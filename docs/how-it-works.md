@@ -84,12 +84,23 @@ follow `SKILL.md` as instructions) and run shell commands can take either role.
 
 A request can take several tasks: the parts of a split, queued tasks, or stages the implementer
 starts one after another. That sequence is a *run*. Between tasks, the reviewer waits in
-`collab join --after <finished-task>`, which looks at the newest task of that project:
+`collab join --after <finished-task>`. On each poll it first looks for a run end from that task on (the
+first of `<finished-task>` and the tasks after it that `collab end` was run on), then at the newest
+task of that project, both from one list of the project's tasks:
 
+- a run end: `join` prints its final report and returns 10 (`WORK COMPLETE`), even when a newer task
+  (a new run) already exists, so the reviewer of an ended run never joins the next run's task;
 - a new active task: `join` prints its brief (exit 0);
-- `collab end` was run on it: `join` prints the final report and returns 10 (`WORK COMPLETE`);
 - it ended `ESCALATED`, `ABORTED` or `STALLED`: `join` returns 10 (`TASK FINISHED`);
 - it's `DONE` and nothing new has started for `COLLAB_IDLE_SECS`: `join` returns 13.
+
+While a run is open (its newest task `DONE`, no `end` yet), the `DONE` output of `approve`, `wait`
+and `answer` names each agent's next command in two `NEXT (reviewer)` / `NEXT (implementer)` lines
+(`join --after <task>`; `queue next`, then `collab -t <task> end`), `status` prints a `run:` line
+(still open, continued in a later task, or ended) and `collab watch` shows `run open`. For an older
+`DONE` task whose run continued, the reviewer line stays and the implementer line names the later
+task; once the run ended, neither is printed. So they never point at an `end` that would be refused. `collab abort` on a `DONE` task is refused (exit 1, naming `collab -t <task> end` when the
+run is open): an approved task stays approved.
 
 `collab end` (implementer) needs the project's newest task to be `DONE` and no queued task for the
 project that would start on its own. Tasks waiting for the user's go-ahead (`--confirm` or held)
@@ -112,7 +123,9 @@ previous `end` in that project.
   doesn't find the task, and `collab watch` shows that folder's own newest (active) task (or, if
   it has none, the last task started anywhere); `-t <task-id>` reaches it from any folder.
 - **Pairs stay apart:** `init` prints `reviewer: /collab review <task-id>`, and a reviewer started
-  with a task id joins with `collab -t <task-id> join`. A bare `join` only looks at the folder's
+  with a task id joins with `collab -t <task-id> join`. A pinned `join` on a task that is already
+  finished returns 10 at once instead of waiting: `WORK COMPLETE` if its run ended, otherwise
+  `TASK FINISHED`, naming `collab join --after <task-id>` for a `DONE` task. A bare `join` only looks at the folder's
   project (no fallback to `$COLLAB_HOME/current`, the last task started anywhere), and refuses
   (exit 1, listing them) when the folder contains several projects with an active task. Each task
   has one reviewer: `join` writes `tasks/<id>/reviewer.seen`, whose mtime the reviewer's `wait`,
@@ -120,9 +133,9 @@ previous `end` in that project.
   holds the turn and isn't idle), another `join` is refused (exit 1); `join --force` takes over.
 - `collab queue next` shows the first item for the current folder. `collab init <slug> --from-queue`
   removes it and applies its options (flags given to `init` override them).
-- When a task ends `DONE` and more items are waiting, `wait` and the reviewer's `approve` print a
-  `QUEUE:` line. The implementer starts the next item, and the reviewer, as after every `DONE`,
-  runs `collab join --after <task>` (see *Runs*).
+- When a task ends `DONE` and more items are waiting, `wait`, `answer` and the reviewer's `approve`
+  print a `QUEUE:` line. The implementer starts the next item, and the reviewer, as after every
+  `DONE`, runs `collab join --after <task>` (see *Runs*).
   Any other ending (`ESCALATED`, `STALLED`, `ABORTED`) pauses the queue.
 - `collab queue split` (implementer, once, before its first `plan` or `ready`) splits the current
   task. The parts come on stdin, separated by `=== part ===` lines. Part 1 stays the current task
@@ -304,7 +317,7 @@ Reference and config format: [reference.md](reference.md#sounds-and-speech).
 | `DECISION` | human | an agent asked the user to choose; `collab answer` resumes the task |
 | `DONE` | — | the reviewer approved |
 | `ESCALATED` | — | an agent hit a blocker, or the user chose *stop* at the round limit |
-| `ABORTED` | — | stopped with `collab abort` |
+| `ABORTED` | — | stopped with `collab abort` (not possible on a `DONE` task) |
 | `STALLED` | — | nobody handed off for too long |
 
 ## Exit codes
@@ -315,7 +328,7 @@ Agents branch on these, so they are part of the protocol:
 |---|---|
 | `0` | OK / it's your turn |
 | `1` | error (message on stderr) |
-| `10` | the task is finished; stop looping (`join --after`: the run ended, or a task ended without approval) |
+| `10` | the task is finished; stop looping (`join --after`: the run ended, or a task ended without approval; a pinned `join` on a finished task: nothing to join) |
 | `11` | `wait` timed out and it's still not your turn; run it again (with `--attempt N`, the message names `--attempt N+1`: the option has no other effect, it only keeps agent loop guards such as OpenCode's `doom_loop` from seeing identical calls) |
 | `12` | submit refused: a note for you is not acknowledged (`Note #N`) in your message |
 | `13` | the other agent looks unresponsive; ask the user whether to stop or keep waiting |

@@ -1454,6 +1454,62 @@ test('DONE tells both agents when more queued tasks are waiting', () => {
   assert.doesNotMatch(s.run(['wait', 'implementer', '--timeout', '1']).out, /QUEUE:/);
 });
 
+test('DONE names each agent\'s next command; status, watch and abort know where the run stands', () => {
+  const s = sandbox();
+  s.run(['init', 'n1'], { input: 'b' });
+  const a = s.state().id;
+  s.run(['submit', 'implementer', 'ready'], { input: 'v1' });
+  let r = s.run(['submit', 'reviewer', 'approve'], { input: 'ok' });
+  assert.equal(r.code, 10);
+  const next = [`NEXT (reviewer): run 'collab join --after ${a}' (without -t)`, "NEXT (implementer): run 'collab queue next' and follow what it says", `run 'collab -t ${a} end' with a final report`];
+  for (const n of next) assert.ok(r.out.includes(n), `approve: ${n}\n${r.out}`);
+  assert.doesNotMatch(r.out, /QUEUE:/, 'empty queue: no QUEUE line, the NEXT lines still come');
+  r = s.run(['-t', a, 'wait', 'implementer', '--timeout', '1']);
+  for (const n of next) assert.ok(r.out.includes(n), `wait: ${n}`);
+  assert.match(s.run(['-t', a, 'status']).out, new RegExp(`run: +still open: a reviewer may be waiting in 'collab join --after ${a}'`));
+  r = s.run(['-t', a, 'watch', '--once']).out;
+  assert.match(r, new RegExp(`run open: next task, or collab -t ${a} end`));
+  assert.match(r, new RegExp(`stop here and free the reviewer: collab -t ${a} end`));
+  assert.doesNotMatch(r, /stop: collab abort/);
+
+  // abort keeps an approved task approved and points to end.
+  r = s.run(['-t', a, 'abort']);
+  assert.equal(r.code, 1);
+  assert.match(r.err, new RegExp(`${a} is DONE \\(approved\\); abort would overwrite that\\. .*'collab -t ${a} end'`));
+  assert.equal(s.state().status, 'DONE');
+
+  // The run goes on in B: A's hints and abort point at B, never at an 'end' on A that would be refused.
+  s.run(['init', 'n2'], { input: 'b' });
+  const b = s.state().id;
+  // A delayed wait on A (B started first): the reviewer is still told to follow the run, the
+  // implementer is sent to B, and nothing suggests an 'end' on A.
+  r = s.run(['-t', a, 'wait', 'reviewer', '--timeout', '1']);
+  assert.equal(r.code, 10);
+  assert.ok(r.out.includes(`NEXT (reviewer): run 'collab join --after ${a}' (without -t)`), r.out);
+  assert.ok(r.out.includes(`NEXT (implementer): the run continued in ${b}: carry on there`), r.out);
+  assert.ok(!r.out.includes(`collab -t ${a} end`), r.out);
+  assert.match(s.run(['join', '--after', a, '--timeout', '1']).out, new RegExp(`joined task: ${b}`), 'and that command does join B');
+  assert.match(s.run(['-t', a, 'status']).out, new RegExp(`run: +continued in ${b}`));
+  assert.doesNotMatch(s.run(['-t', a, 'watch', '--once']).out, /run open|free the reviewer/);
+  assert.match(s.run(['-t', a, 'abort']).err, new RegExp(`run continued in ${b}: abort or end that task instead`));
+
+  // B approved and the run ended on B: A and B both report the end, nothing suggests 'end' again.
+  s.run(['submit', 'implementer', 'ready'], { input: 'v1' });
+  s.run(['submit', 'reviewer', 'approve'], { input: 'ok' });
+  assert.equal(s.run(['-t', b, 'end'], { input: 'report' }).code, 0);
+  for (const t of [a, b]) {
+    assert.doesNotMatch(s.run(['-t', t, 'wait', 'reviewer', '--timeout', '1']).out, /NEXT \(/, t);
+    assert.match(s.run(['-t', t, 'abort']).err, /its run already ended/, t);
+  }
+  assert.match(s.run(['-t', a, 'status']).out, new RegExp(`run: +ended after ${b}`));
+  assert.match(s.run(['-t', b, 'status']).out, /run: +ended \d{4}-/);
+
+  // An active task still aborts as before.
+  s.run(['init', 'n3'], { input: 'b' });
+  assert.equal(s.run(['abort']).code, 0);
+  assert.equal(s.state().status, 'ABORTED');
+});
+
 test('watch shows the task position within its project and -t pins an older task', () => {
   const s = sandbox();
   s.run(['init', 'one'], { input: 'first brief' });
@@ -1543,6 +1599,80 @@ test('join --after follows the run to the next task and stops when the implement
   approveCurrent(s);
   r = s.run(['end'], { input: 'done' });
   assert.match(r.out, /1 task\(s\), 0 recorded decision/);
+});
+
+test('join --after: an ended run stays ended when a new task starts before the reviewer looks', () => {
+  const s = sandbox();
+  s.run(['init', 'a-run'], { input: 'a' });
+  const a = s.state().id;
+  approveCurrent(s);
+  assert.equal(s.run(['-t', a, 'end'], { input: 'run 1 report' }).code, 0);
+  // A new run starts (active task) before the reviewer of run 1 polls: it must not join it.
+  s.run(['init', 'b-new'], { input: 'b brief' });
+  const b = s.state().id;
+  let r = s.run(['join', '--after', a, '--timeout', '1']);
+  assert.equal(r.code, 10, r.out);
+  assert.match(r.out, new RegExp(`^WORK COMPLETE: the implementer ended the run after ${a}`));
+  assert.match(r.out, /run 1 report/);
+  assert.equal(s.run(['-t', b, 'join', '--timeout', '1']).code, 0, 'the new run is still free for its own reviewer');
+
+  // The end is on a later task of the run: A → B (ended) → C started; the reviewer is still on --after A.
+  approveCurrent(s);
+  assert.equal(s.run(['-t', b, 'end'], { input: 'run 2 report' }).code, 0);
+  s.run(['init', 'c-next'], { input: 'c' });
+  r = s.run(['join', '--after', a, '--timeout', '1']);
+  assert.equal(r.code, 10, r.out);
+  assert.match(r.out, new RegExp(`WORK COMPLETE: the implementer ended the run after ${a}`), 'the first end from A on');
+  r = s.run(['join', '--after', b, '--timeout', '1']);
+  assert.equal(r.code, 10);
+  assert.match(r.out, new RegExp(`after ${b}[\\s\\S]*run 2 report`));
+
+  // Ordinary path unchanged: a run that hasn't ended is followed to its next task.
+  const c = s.state().id;
+  approveCurrent(s);
+  s.run(['init', 'd-part'], { input: 'd brief' });
+  r = s.run(['join', '--after', c, '--timeout', '1']);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /joined task: d-part-[\s\S]*d brief/);
+
+  // The end is on a later task than C itself: C → D (ended) → E started; the reviewer is still on --after C.
+  const d = s.state().id;
+  approveCurrent(s);
+  assert.equal(s.run(['-t', d, 'end'], { input: 'run 3 report' }).code, 0);
+  s.run(['init', 'e-new'], { input: 'e' });
+  r = s.run(['join', '--after', c, '--timeout', '1']);
+  assert.equal(r.code, 10, r.out);
+  assert.match(r.out, new RegExp(`^WORK COMPLETE: the implementer ended the run after ${d}[\\s\\S]*run 3 report`));
+});
+
+test('a pinned join on a finished task stops and names the right command', () => {
+  const s = sandbox();
+  s.run(['init', 'pin'], { input: 'b' });
+  const a = s.state().id;
+  approveCurrent(s);
+  let r = s.run(['-t', a, 'join', '--timeout', '1']);
+  assert.equal(r.code, 10, r.out);
+  assert.match(r.out, new RegExp(`^TASK FINISHED: DONE \\(${a}\\)`));
+  assert.ok(r.out.includes(`run 'collab join --after ${a}' (without -t)`), r.out);
+  assert.equal(s.run(['join', '--timeout', '1', '--force'], { env: { COLLAB_TASK: a } }).code, 10, '$COLLAB_TASK pins too');
+  // A plain join (not pinned) still waits for a new task.
+  assert.equal(s.run(['join', '--timeout', '1']).code, 11);
+
+  s.run(['-t', a, 'end'], { input: 'report' });
+  r = s.run(['-t', a, 'join', '--timeout', '1']);
+  assert.equal(r.code, 10);
+  assert.match(r.out, new RegExp(`^WORK COMPLETE: task ${a} is DONE and the implementer ended the run after ${a}`));
+  assert.ok(r.out.includes(`run 'collab join --after ${a}' (without -t) to read the final report`), r.out);
+  assert.equal(s.run(['join', '--timeout', '1']).code, 11, 'plain join after an ended run: waits for a new run');
+  // -t with --after: --after decides, as before.
+  assert.equal(s.run(['-t', a, 'join', '--after', a, '--timeout', '1']).code, 10);
+
+  s.run(['init', 'stop'], { input: 'b' });
+  const b = s.state().id;
+  s.run(['abort']);
+  r = s.run(['-t', b, 'join', '--timeout', '1']);
+  assert.equal(r.code, 10);
+  assert.match(r.out, new RegExp(`^TASK FINISHED: ABORTED \\(${b}\\)\\. Nothing to join\\.`));
 });
 
 test('idle and stall count from the turn start: notes and reads are no sign of life', () => {

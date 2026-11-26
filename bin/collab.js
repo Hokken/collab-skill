@@ -3,7 +3,7 @@
 // (e.g. Claude Code and Codex CLI) through a shared state folder in ~/.collab.
 //
 // Exit codes: 0 ok / your turn, 1 error, 10 task finished (DONE, ESCALATED,
-// ABORTED, STALLED) or, for 'join --after', the implementer ended the run,
+// ABORTED, STALLED; a pinned 'join' on a finished task) or, for 'join --after', the implementer ended the run,
 // 11 wait timed out (not your turn yet — just run it again),
 // 12 submit refused because a note for you is not acknowledged ("Note #N") in your message,
 // 13 the other agent looks unresponsive — ask the user whether to stop or keep waiting,
@@ -1556,9 +1556,19 @@ function currentId() {
 // anywhere. So two pairs working in different projects never pick up each other's task.
 const projectTaskId = () => latestTask(process.cwd());
 function latestTask(dir) {
-  const ids = projectTasks(dir);
+  return latestOf(projectTasks(dir));
+}
+// The newest active task of a project's task list (oldest first), else its newest task.
+function latestOf(ids) {
   const active = ids.filter((id) => { try { return !isTerminal(readState(path.join(TASKS, id)).status); } catch { return false; } });
   return active.slice(-1)[0] || ids.slice(-1)[0] || '';
+}
+// The first task from `after` on (in the project's task list) whose run the implementer ended:
+// the end of the run that `after` belongs to, even when newer tasks (a new run) exist. '' if none.
+function runEndFrom(ids, after) {
+  const from = ids.indexOf(after);
+  if (from < 0) return '';
+  return ids.slice(from).find((id) => { try { return !!readState(path.join(TASKS, id)).ended; } catch { return false; } }) || '';
 }
 const rawTaskId = () => TASK_OVERRIDE || process.env.COLLAB_TASK || projectTaskId() || currentId();
 
@@ -2172,9 +2182,32 @@ function holdParts(st) {
 }
 const queueCount = (dir) => forProject(readQueue(), dir).length;
 
-function queueLine(st) {
+// What each agent runs after a DONE whose run is still open, so neither depends on remembering
+// SKILL.md: the reviewer follows the run, the implementer goes on or ends it (which frees the reviewer).
+function doneLines(st) {
+  if (st.status !== 'DONE') return [];
   const n = queueCount(st.project_dir);
-  return n ? `QUEUE: ${n} more task(s) waiting for this project. Implementer: start the next one ('collab queue next'). Reviewer: run 'collab join --after ${st.id}' to wait for it.` : '';
+  const run = runOf(st);
+  return [
+    ...(n && !run.endedAfter ? [`QUEUE: ${n} more task(s) waiting for this project.`] : []),
+    // A continued run (a later task exists) still needs the reviewer to follow it; only the
+    // implementer's 'end' on this task would be refused, so it is pointed at the later task.
+    ...(run.endedAfter ? [] : [
+      `NEXT (reviewer): run 'collab join --after ${st.id}' (without -t): it joins the implementer's next task or stops when the run ends.`,
+      run.open
+        ? `NEXT (implementer): run 'collab queue next' and follow what it says (some tasks need the user's go-ahead first), or start the next part of the user's request; once all of it is done, run 'collab -t ${st.id} end' with a final report. Until then the reviewer keeps waiting.`
+        : `NEXT (implementer): the run continued in ${run.latest}: carry on there; the run is ended from its newest task.`,
+    ]),
+  ];
+}
+// Where a DONE task's run stands: ended (on this task or a later one: endedAfter), continued in a
+// later task (latest), or still open on this task (open: a reviewer may be waiting in 'join --after').
+function runOf(st) {
+  if (st.status !== 'DONE') return { open: false, endedAfter: '', latest: '' };
+  const ids = projectTasks(st.project_dir);
+  const endedAfter = st.ended ? st.id : runEndFrom(ids, st.id);
+  const latest = latestOf(ids);
+  return { open: !endedAfter && latest === st.id, endedAfter, latest };
 }
 
 // --- project lessons ----------------------------------------------------------------------
@@ -2754,10 +2787,28 @@ async function cmdJoin(args) {
   const pinned = TASK_OVERRIDE || process.env.COLLAB_TASK;
   if (pinned && !opts.after && !fs.existsSync(statePath(path.join(TASKS, pinned)))) die(`task not found: ${pinned}`);
   for (;;) {
-    const id = projectDir ? latestTask(projectDir) : pinned || joinableTask(process.cwd());
+    // --after: one task list per poll decides both whether the run ended and which task is next,
+    // so a task created between two lookups can't hide an end that already happened.
+    const ids = projectDir ? projectTasks(projectDir) : null;
+    const ended = ids ? runEndFrom(ids, opts.after) : '';
+    const id = ids ? ended || latestOf(ids) : pinned || joinableTask(process.cwd());
     const d = id && path.join(TASKS, id);
     if (d && fs.existsSync(statePath(d))) {
       const st = readState(d);
+      // A pinned task that is already finished: nothing to join, and waiting would never end.
+      if (!projectDir && pinned && isTerminal(st.status)) {
+        const runEnd = st.status === 'DONE' ? runEndFrom(projectTasks(st.project_dir), id) : '';
+        if (runEnd) {
+          out(`WORK COMPLETE: task ${id} is DONE and the implementer ended the run after ${runEnd}. Nothing to join.`);
+          out(`Reviewer: run 'collab join --after ${id}' (without -t) to read the final report, then stop.`);
+        } else if (st.status === 'DONE') {
+          out(`TASK FINISHED: DONE (${id}). Nothing to join here.`);
+          out(`Reviewer: to wait for the implementer's next task, run 'collab join --after ${id}' (without -t).`);
+        } else {
+          out(`TASK FINISHED: ${st.status} (${id}). Nothing to join.`);
+        }
+        exit(EXIT_TERMINAL);
+      }
       if (!isTerminal(st.status)) {
         // Check and claim under the task lock, so two reviewers joining at once can't both get in.
         withLock(d, () => {
@@ -2955,7 +3006,7 @@ async function cmdWait(args) {
     if (isTerminal(st.status)) {
       out(`TASK FINISHED: ${st.status} (${isPlan(st) ? 'plan round' : 'round'} ${phaseRound(st)})`);
       printEntry(d, latestEntry(d));
-      if (st.status === 'DONE' && queueLine(st)) out(queueLine(st));
+      for (const l of doneLines(st)) out(l);
       exit(EXIT_TERMINAL);
     }
     if (st.turn === role) {
@@ -3316,7 +3367,7 @@ async function cmdSubmit(args) {
   notify(`${st.id}: ${st.status}`, { silent: sounded });
   if (st.status === 'ESCALATED') pushPhone(st, `Escalated by the ${role}: ${headline(body)}`, { priority: 'high' });
   holdParts(st);
-  if (st.status === 'DONE' && queueLine(st)) out(queueLine(st));
+  for (const l of doneLines(st)) out(l);
   if (isTerminal(st.status)) exit(EXIT_TERMINAL);
 }
 
@@ -3938,6 +3989,10 @@ function cmdStatus() {
   if (describeOpts(st.options).length) out(`options: ${describeOpts(st.options).join(' · ')}`);
   out(`sound:   ${describePrefs(soundPrefs(st))}`);
   out(`queue:   ${queueCount(st.project_dir)} waiting for this project`);
+  const run = runOf(st);
+  if (run.endedAfter) out(`run:     ended${run.endedAfter === st.id ? ` ${st.ended.at}` : ` after ${run.endedAfter}`}`);
+  else if (run.open) out(`run:     still open: a reviewer may be waiting in 'collab join --after ${st.id}'; the implementer starts the next task or runs 'collab -t ${st.id} end'`);
+  else if (st.status === 'DONE') out(`run:     continued in ${run.latest}`);
   out(`folder:  ${d}`);
 }
 
@@ -3966,6 +4021,14 @@ function cmdList() {
 function cmdAbort() {
   const d = taskDir();
   const st = withLock(d, () => {
+    const s0 = readState(d);
+    // An approved task stays approved: stopping after it means ending the run, which frees the reviewer.
+    if (s0.status === 'DONE') {
+      const run = runOf(s0);
+      if (run.endedAfter) die(`${s0.id} is DONE and its run already ended${run.endedAfter === s0.id ? '' : ` after ${run.endedAfter}`}: nothing to abort`);
+      if (!run.open) die(`${s0.id} is DONE (approved) and its run continued in ${run.latest}: abort or end that task instead`);
+      die(`${s0.id} is DONE (approved); abort would overwrite that. To stop here and release a reviewer waiting in 'join --after', run 'collab -t ${s0.id} end' with a final report`);
+    }
     const ns = update(d, (s) => { s.status = 'ABORTED'; s.turn = 'none'; s.updated_by = 'human'; });
     sound(ns, 'abort');
     return ns;
@@ -4035,7 +4098,7 @@ function cmdAnswer(args) {
     out(`collab: ${treeErr}`);
     out("no verified approval was recorded: 'collab verify' will not pass for this task.");
   }
-  if (st.status === 'DONE' && queueLine(st)) out(queueLine(st));
+  for (const l of doneLines(st)) out(l);
 }
 
 // Decisions of the given tasks, as markdown: the user's answers, and the "## Decisions taken"
@@ -4291,7 +4354,8 @@ function renderWatch(view, cols, rows, { color = true, keys = true, pad = true }
     const idle = idleReason(st);
     if (idle) lines.push(`${RD}${B}⚠  looks unresponsive:${R}${RD} ${idle} — collab abort / collab snooze${R}`);
   } else {
-    lines.push(`${D}finished at ${localTime(endedAt * 1000)}${R}`);
+    lines.push(`${D}finished at ${localTime(endedAt * 1000)}${R}${runOf(st).open
+      ? `  ·  ${Y}run open: next task, or collab -t ${st.id} end${R}` : ''}`);
   }
   const rule = `${D}${'─'.repeat(cols)}${R}`;
   lines.push(rule);
@@ -4359,7 +4423,8 @@ function renderWatch(view, cols, rows, { color = true, keys = true, pad = true }
   const flash = view.flash && view.flash.until > Date.now() ? `${G}${view.flash.text}${R}  ` : '';
   lines.push(keys
     ? `${flash}${D}↑↓ step · ←→ task · space/b scroll · g/G first/latest · f follow: ${view.follow ? 'on' : 'off'} · c copy id · q quit${R}`
-    : `${D}steer: collab note "…"  ·  stop: collab abort${R}`);
+    : active ? `${D}steer: collab note "…"  ·  stop: collab abort${R}`
+      : runOf(st).open ? `${D}stop here and free the reviewer: collab -t ${st.id} end${R}` : `${D}finished  ·  full entries: collab show N${R}`);
   return lines.slice(0, rows).map((l) => clipAnsi(l, cols));
 }
 
@@ -4479,7 +4544,8 @@ ${B}FOR YOU (the human)${R}
                               (lockfile patches omitted: --all shows them;
                               --since-review: only what changed since the last review)
   ${C}list${R}                        All tasks (* = current) with status and round
-  ${C}abort${R}                       Stop the current task; both agents exit their loop
+  ${C}abort${R}                       Stop the current task; both agents exit their loop (refused on a
+                              DONE task: run 'collab end' to stop after an approved one)
   ${C}answer${R} <N | text>           Answer a pending decision (option N, or your own words)
   ${C}queue${R}                       List queued tasks (* = this project)
   ${C}queue add${R} [options] "task"  Queue a task; the implementer starts it after the current one
@@ -4519,7 +4585,8 @@ ${B}USED BY THE AGENTS${R} ${D}(the skill runs these for you)${R}
                               a shared drafts folder before 'init'); never write them in the project
   ${C}join${R} [--after ID] [--force]   Reviewer: wait until a task exists in this folder's project (or
                               the -t task), print its brief; with --after (the task it just
-                              finished), stop when the run ends. Refused when the task already
+                              finished), stop when its run ends; a -t task that is already
+                              finished exits 10 at once. Refused when the task already
                               has a live reviewer; --force takes over from a dead one
   ${C}end${R}                         Implementer: the whole request is done; ends the run for both
                               (final report on stdin or --file)

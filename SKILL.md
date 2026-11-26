@@ -65,7 +65,8 @@ contains this SKILL.md; its name may be `Collab` or `collab`). Run `collab help`
 - **Pin your task:** once `collab init` (implementer) or `collab join` (reviewer) prints the
   task id, pass `-t <task-id>` as the first argument on **every** later call, e.g.
   `collab -t dark-mode-20260926-120000 wait reviewer`. That way a second collab pair started
-  elsewhere can never redirect you to its task.
+  elsewhere can never redirect you to its task. The one exception: the reviewer's
+  `collab join --after <id>` after a DONE runs **without** `-t` (it follows the run to its next task).
 - **Never mute the task's sounds:** run the task's commands (`note`, `progress`, `wait`, `submit`,
   `diff`, `answer`, …) as they are, never with `COLLAB_SOUND=0` or any other mute in front. The user
   follows the run by ear, and a muted command makes its event silent for them. `COLLAB_SOUND=0` is
@@ -93,7 +94,8 @@ contains this SKILL.md; its name may be `Collab` or `collab`). Run `collab help`
   the round limit was reached (see *Decisions for the user*), `17` = the project files changed
   since the implementer's handoff (a refused `approve` or `changes`) or since the approval
   (`collab verify`), `1` = error.
-  For `join --after`, `10` also means the implementer ended the run.
+  For `join --after`, `10` also means the implementer ended the run; for a `-t` `join`, that the task
+  is already finished (nothing to join).
 - **Start both agents from the same project folder** when you can. A folder and the folders
   inside it count as one project (e.g. a repo root and a module in it), so tasks and the queue
   are still shared if they differ. But `--check` runs, and `collab diff` paths are shown,
@@ -218,7 +220,9 @@ you to stop, they will interrupt you.
 - **If the shell tool stops the command before it exits** (a tool timeout, "command timed out",
   an interrupted or killed process, no exit code), that is not an error in the task. Run the same
   command again, with a `--timeout` below the shell tool's limit (e.g. `--timeout 240` for a
-  5-minute limit). The same goes for any exit code other than 0, 10, 13, 16 and the ones listed for
+  5-minute limit). If you can't run it again (e.g. the tool says not to restart it), run
+  `collab -t <id> status` once before you stop: on a DONE, the implementer follows step 5 of its
+  loop, the reviewer step 6. The same goes for any exit code other than 0, 10, 13, 16 and the ones listed for
   `submit`: check `collab -t <id> status`, then go back to waiting.
 
 ## Implementer loop
@@ -326,6 +330,13 @@ you to stop, they will interrupt you.
      The CLI appends each task's last *Closeout*, the reviewer's *For the user* briefings, every
      answer the user gave and every *Decisions taken* section of the run, and stops the reviewer.
      Then stop, and give the user that report (`collab -t <id> show`), all of it included.
+   - **Never stop after a DONE without `end`.** If you stop for any other reason (the user says
+     stop, you can't keep waiting), still run `collab -t <id> end` with a report of what is done
+     and what is left (it frees the reviewer waiting in `join --after`). If `end` is refused, act on
+     its message: queued tasks → ask the user whether to start or remove them; "not the latest
+     task" → the run continued in that task, so end it from there once it is DONE. If you still
+     can't end, tell the user the reviewer is still waiting and what blocks the end (the queued
+     tasks, or the newer task to finish and end).
    - **ESCALATED, STALLED or ABORTED:** stop. Give the user a short report and explain what needs
      a decision. **Don't start queued tasks**: the queue waits until the user runs
      `/collab implement` again.
@@ -417,6 +428,8 @@ EOF
    then prints the brief. The implementer usually starts the task within minutes of the request,
    but it can take longer. On exit 11, run the same `join` again, as many times as it takes (see
    *How to wait*). Never end your turn with "no active task".
+   **Exit 10** means the task you were given is already finished. If the output names
+   `collab join --after <id>`, run that and continue as in step 6; otherwise stop and tell the user.
    **Exit 1 with "already has a reviewer"** means another reviewer is working on that task (often
    another pair's), and **"several projects"** means your folder matches more than one active
    task. Don't pick one yourself: stop, show the user the message, and let them restart you with
@@ -605,7 +618,10 @@ by running the task's commands with `COLLAB_SOUND=0` (see *The CLI*).
   Agents use `collab note --from <their role> "…"` (see *Notes*); every note must be acknowledged
   as `Note #N` in the target's next handoff.
 - `collab answer <N | text>`: answer a pending decision
-- `collab status`, `collab log`, `collab list`, `collab abort` (stops both loops)
+- `collab status`, `collab log`, `collab list`, `collab abort` (stops both loops; refused on an
+  approved task)
+- `collab -t <id> end` (final report on stdin): end the run after an approved task yourself, which
+  also frees a reviewer still waiting in `join --after`
 - `collab snooze [MIN]`: keep waiting on a slow agent; `collab clean`: delete finished tasks
 - `collab queue add [options] "…"`, `collab queue`, `collab queue rm N`: manage the task queue
 - `collab queue split [--reason TEXT]`: implementer only, split the current task (see *Splitting a task*)
