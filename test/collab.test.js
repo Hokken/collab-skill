@@ -1510,6 +1510,19 @@ test('DONE names each agent\'s next command; status, watch and abort know where 
   assert.equal(s.state().status, 'ABORTED');
 });
 
+test("'end' without a report says what it needs", () => {
+  const s = sandbox();
+  s.run(['init', 'last'], { input: 'b' });
+  approveCurrent(s);
+  let r = s.run(['end']);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /'collab end' needs a final report \('## Final report'.*piped on stdin \(e\.g\. a heredoc\) or passed with --file PATH \(it was empty\)/);
+  assert.equal(s.state().ended, undefined, 'nothing ended');
+  r = s.run(['end'], { input: '## Final report\ndone' });
+  assert.equal(r.code, 0, r.err);
+  assert.ok(s.state().ended);
+});
+
 test('watch shows the task position within its project and -t pins an older task', () => {
   const s = sandbox();
   s.run(['init', 'one'], { input: 'first brief' });

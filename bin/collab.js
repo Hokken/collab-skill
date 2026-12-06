@@ -1761,16 +1761,17 @@ function markSeen(st, role) {
 }
 
 // Message bodies come from --file (recommended in PowerShell) or stdin.
-function readBody(file) {
+// `need` replaces the generic errors for a missing or empty body (e.g. what `end` needs).
+function readBody(file, need) {
   let text;
   if (file) {
     try { text = fs.readFileSync(file, 'utf8'); } catch (e) { die(`cannot read ${file}: ${e.message}`); }
   } else {
-    if (process.stdin.isTTY) die('message body must be piped on stdin (e.g. a heredoc) or passed with --file PATH');
+    if (process.stdin.isTTY) die(need || 'message body must be piped on stdin (e.g. a heredoc) or passed with --file PATH');
     try { text = fs.readFileSync(0, 'utf8'); } catch { text = ''; }
   }
   text = text.replace(/^﻿/, '').replace(/\r\n/g, '\n');
-  if (!/\S/.test(text)) die('message body is empty');
+  if (!/\S/.test(text)) die(need ? `${need} (it was empty)` : 'message body is empty');
   return text.endsWith('\n') ? text : `${text}\n`;
 }
 
@@ -4202,7 +4203,7 @@ function cmdEnd(args) {
   const queued = forProject(readQueue(), pre.project_dir);
   const waiting = queued.filter((it) => !(it.options && it.options.confirm));
   if (waiting.length) die(`${waiting.length} queued task(s) still waiting for this project: start them, or remove them with 'collab queue skip' / 'queue rm'`);
-  let body = readBody(opts.file);
+  let body = readBody(opts.file, "'collab end' needs a final report ('## Final report': what was delivered, task by task; anything left for the user), piped on stdin (e.g. a heredoc) or passed with --file PATH");
   if (queued.length) {
     body += `\n## Left in the queue for your go-ahead\n${queued.map((it) => `- #${it.id}: ${headline(it.text)}`).join('\n')}\n`;
   }

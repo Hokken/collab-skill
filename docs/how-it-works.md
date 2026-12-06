@@ -105,6 +105,7 @@ run is open): an approved task stays approved.
 `collab end` (implementer) needs the project's newest task to be `DONE` and no queued task for the
 project that would start on its own. Tasks waiting for the user's go-ahead (`--confirm` or held)
 stay queued and are listed in the report.
+Without a report on stdin or `--file` it fails (exit 1) with a message saying what it needs.
 It writes an `end` entry with the implementer's report, followed by each task's closeout (the
 `## Closeout` of its last `ready`, or "no structured closeout recorded" for older tasks), the
 reviewer's `## For the user` briefings (from a build approve, never the plan approval), and every
