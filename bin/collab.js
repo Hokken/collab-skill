@@ -39,6 +39,8 @@ const DEFAULT_MAX_ROUNDS = envInt('COLLAB_MAX_ROUNDS', 4);
 const CHECK_TIMEOUT = envInt('COLLAB_CHECK_TIMEOUT', 1800); // --check commands time out after 30 min
 const LOCK_WAIT = envInt('COLLAB_LOCK_SECS', 10);      // wait this long before checking a lock's owner (tests lower it)
 const DECIDE_REPEAT = envInt('COLLAB_DECIDE_REPEAT_SECS', 30); // a pending decision is sounded again this often (0: never)
+const BRIEF_MAX_AGE = envInt('COLLAB_BRIEF_MAX_AGE_SECS', 3600); // 'init --file' refuses a brief file older than this (0: never)
+const DRAFT_KEEP_DAYS = 7;                             // 'init' deletes drafts older than this
 
 const EXIT_TERMINAL = 10;
 const EXIT_TIMEOUT = 11;
@@ -2183,20 +2185,86 @@ function holdParts(st) {
 }
 const queueCount = (dir) => forProject(readQueue(), dir).length;
 
+// The queue belongs to the project folder, not to a request: a task queued yesterday for other
+// work must not look like the next step of today's run. An item is tied to a run when it is a
+// part of a split task ('part.parent') or was queued while that run was open ('run': the task
+// that was the project's newest then). Everything else is the project's backlog, which only a run
+// started from the queue ('/collab implement' without a task) works through.
+const stateOf = (id) => { try { return id ? readState(path.join(TASKS, id)) : null; } catch { return null; } };
+const runOpenAt = (st) => !!st && st.status === 'DONE' && !st.ended;
+
+// The task a 'queue add' in this folder belongs to: the project's active task, or its approved
+// task while the run is not ended. An approved task nobody followed up on for STALL seconds is an
+// abandoned run, which must not claim what is queued later.
+function openRunTask(dir) {
+  const st = stateOf(latestTask(dir));
+  if (!st) return null;
+  if (!isTerminal(st.status)) return st;
+  return runOpenAt(st) && epoch() - (st.updated_epoch || 0) < STALL ? st : null;
+}
+
+// The tasks of st's run so far: st and the approved, not ended tasks right before it.
+function runChain(st) {
+  const ids = projectTasks(st.project_dir);
+  const chain = [st];
+  for (let i = ids.indexOf(st.id) - 1; i >= 0; i--) {
+    const t = stateOf(ids[i]);
+    if (!runOpenAt(t)) break;
+    chain.unshift(t);
+  }
+  return chain;
+}
+
+// Does st's run work through the whole backlog? Set by 'init --from-queue'; a task from before
+// that was recorded does when it came from the queue itself (not as a split part).
+const worksQueue = (st) => (st.queue_run !== undefined ? !!st.queue_run : st.queue_item !== undefined && !st.part);
+
+// The project's queued tasks, seen from st's run: its own (mine) and the backlog (others).
+function runQueue(st, q = readQueue()) {
+  const items = forProject(q, st.project_dir);
+  if (worksQueue(st)) return { mine: items, others: [] };
+  const chain = runChain(st);
+  const ids = new Set(chain.map((t) => t.id));
+  const families = new Set(chain.filter((t) => t.part).map((t) => t.part.parent));
+  const mine = items.filter((it) => (it.run && ids.has(it.run)) || (it.part && (ids.has(it.part.parent) || families.has(it.part.parent))));
+  return { mine, others: items.filter((it) => !mine.includes(it)) };
+}
+
+// The approved task whose run a pinned queue command (-t / $COLLAB_TASK) asks for: the
+// implementer after a DONE. Without a pin, queue commands see the whole project queue.
+function pinnedRun(dir) {
+  const st = stateOf(TASK_OVERRIDE || process.env.COLLAB_TASK);
+  return runOpenAt(st) && sameProject(realDir(st.project_dir), realDir(dir)) && latestTask(st.project_dir) === st.id ? st : null;
+}
+
+// The branch work in this folder is on: the open task's --branch, else the one checked out.
+function currentBranch(dir) {
+  const st = stateOf(latestTask(dir));
+  if (st && st.options && st.options.branch && (!isTerminal(st.status) || runOpenAt(st))) return st.options.branch;
+  const r = git(dir, ['symbolic-ref', '--short', '-q', 'HEAD']);
+  return r.ok ? r.out.trim() : '';
+}
+
 // What each agent runs after a DONE whose run is still open, so neither depends on remembering
 // SKILL.md: the reviewer follows the run, the implementer goes on or ends it (which frees the reviewer).
 function doneLines(st) {
   if (st.status !== 'DONE') return [];
-  const n = queueCount(st.project_dir);
   const run = runOf(st);
+  // While the run is open, only its own queued tasks are its next step; the project's other
+  // queued tasks are named once, as information.
+  const { mine, others } = run.open ? runQueue(st) : { mine: forProject(readQueue(), st.project_dir), others: [] };
+  const n = mine.length;
   return [
-    ...(n && !run.endedAfter ? [`QUEUE: ${n} more task(s) waiting for this project.`] : []),
+    ...(n && !run.endedAfter ? [`QUEUE: ${n} more task(s) waiting for this ${run.open ? 'run' : 'project'}.`] : []),
+    ...(others.length ? [`QUEUE: ${others.length} other task(s) queued for this project, not part of this run: don't start or offer them; 'collab end' lists them for the user.`] : []),
     // A continued run (a later task exists) still needs the reviewer to follow it; only the
     // implementer's 'end' on this task would be refused, so it is pointed at the later task.
     ...(run.endedAfter ? [] : [
       `NEXT (reviewer): run 'collab join --after ${st.id}' (without -t): it joins the implementer's next task or stops when the run ends.`,
       run.open
-        ? `NEXT (implementer): run 'collab queue next' and follow what it says (some tasks need the user's go-ahead first), or start the next part of the user's request; once all of it is done, run 'collab -t ${st.id} end' with a final report. Until then the reviewer keeps waiting.`
+        ? `NEXT (implementer): ${n
+          ? `run 'collab -t ${st.id} queue next' and follow what it says (some tasks need the user's go-ahead first), or start the next part of the user's request`
+          : "if part of the user's request is still to do, start it with 'collab init'"}; once all of it is done, run 'collab -t ${st.id} end' with a final report. Until then the reviewer keeps waiting.`
         : `NEXT (implementer): the run continued in ${run.latest}: carry on there; the run is ended from its newest task.`,
     ]),
   ];
@@ -2614,11 +2682,11 @@ const toSecs = (v, def) => {
 
 function cmdInit(args) {
   const { opts, rest } = takeOpts(args, {
-    values: { ...TASK_OPTS.values, '--dir': 'dir', '--file': 'file', '-f': 'file', '--confirmed': 'confirmed' },
-    flags: { ...TASK_OPTS.flags, '--force': { force: true }, '--from-queue': { fromQueue: true } },
+    values: { ...TASK_OPTS.values, '--dir': 'dir', '--file': 'file', '-f': 'file', '--confirmed': 'confirmed', '--item': 'item' },
+    flags: { ...TASK_OPTS.flags, '--force': { force: true }, '--from-queue': { fromQueue: true }, '--old-file-ok': { oldFileOk: true } },
     optional: TASK_OPTS.optional,
   }, { strict: true });
-  const usage = "usage: collab init <slug> [--from-queue] [--plan] [--max-rounds N] [--check CMD] [--scope GLOBS] [--focus TEXT] [--branch NAME] [--commit] [--phone] [--sound[=voice|tones]] [--dir PATH] [--force] (brief on stdin or --file PATH)";
+  const usage = "usage: collab init <slug> [--from-queue [--item N]] [--plan] [--max-rounds N] [--check CMD] [--scope GLOBS] [--focus TEXT] [--branch NAME] [--commit] [--phone] [--sound[=voice|tones]] [--dir PATH] [--force] (brief on stdin or --file PATH [--old-file-ok])";
   if (!rest[0]) die(usage);
   const slug = rest[0].toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
   if (!slug) die(usage);
@@ -2631,21 +2699,51 @@ function cmdInit(args) {
     if (busy) die(`task '${busy.id}' is still active in this project (${busy.status}). Finish/abort it or pass --force.`);
   }
 
+  // A brief file that was not written for this task (a draft an earlier task left under the same
+  // name, when writing the new one failed) must never start a task: an old file is refused.
+  if (opts.file && !opts.oldFileOk && BRIEF_MAX_AGE > 0) {
+    let age = 0;
+    try { age = Math.floor((Date.now() - fs.statSync(opts.file).mtimeMs) / 1000); } catch { /* readBody says why it can't be read */ }
+    if (age > BRIEF_MAX_AGE) {
+      die(`${opts.file} was last written ${fmtDur(age)} ago, so it looks like the brief of an earlier task; nothing was started. `
+        + "Write this task's brief to a new file ('collab scratch --new <slug>' prints a fresh path) and pass that one, "
+        + 'or add --old-file-ok if this file really is the brief.');
+    }
+  }
   let brief = readBody(opts.file);
 
   // --from-queue takes the next queued task for this project; flags given here override its options.
+  // --from-queue has the two entry points of 'queue next', told apart the same way, by the pin:
+  // 'collab -t <approved task> init … --from-queue' continues that task's run (its next queued
+  // task, or with --item N any task the user asked for) and keeps the run's way of using the
+  // queue; unpinned it is the queue-mode start ('/collab implement' without a task: the
+  // project's first task, or --item N), whose run works through the whole project queue,
+  // whatever an earlier run left open or tagged.
   let item = null;
+  let queueRun = false;
+  if (opts.item !== undefined && !opts.fromQueue) die('--item N goes with --from-queue');
   if (opts.fromQueue) {
+    const want = opts.item === undefined ? null : toSecs(opts.item);
+    const run = pinnedRun(dir);
     item = withQueue((q) => {
-      const i = q.items.findIndex((it) => sameProject(it.project_dir, realDir(dir)));
-      if (i < 0) return null;
+      const all = forProject(q, dir);
+      const it = want === null ? (run ? runQueue(run, q).mine : all)[0] : all.find((x) => x.id === want);
+      if (!it) return null;
       // A --confirm task only starts with the user's recorded go-ahead.
-      if (q.items[i].options && q.items[i].options.confirm && !(opts.confirmed || '').trim()) {
-        die(`queued task #${q.items[i].id} needs the user's go-ahead first: ask them, then pass --confirmed "<their answer>"`);
+      if (it.options && it.options.confirm && !(opts.confirmed || '').trim()) {
+        die(`queued task #${it.id} needs the user's go-ahead first: ask them, then pass --confirmed "<their answer>"`);
       }
-      return q.items.splice(i, 1)[0];
+      queueRun = run ? worksQueue(run) : true;
+      return q.items.splice(q.items.indexOf(it), 1)[0];
     });
-    if (!item) die(`the queue has no task for ${dir}`);
+    if (!item && want !== null) die(`queued task #${want} is not in the queue for ${dir} (see 'collab queue')`);
+    if (!item) die(run ? `the queue has no task for this run (${run.id})` : `the queue has no task for ${dir}`);
+  } else {
+    // A further stage of a run that works through the backlog, started without the queue: the
+    // run keeps doing so. Pinned to its approved task, or while that run is fresh (as for
+    // 'queue add'), so a new request after an abandoned queue run doesn't inherit its backlog.
+    const cont = pinnedRun(dir) || openRunTask(dir);
+    queueRun = runOpenAt(cont) && worksQueue(cont);
   }
   const options = { ...(item ? item.options : {}), ...normTaskOpts(opts) };
   delete options.confirm;
@@ -2724,6 +2822,7 @@ function cmdInit(args) {
     turn_since: ep, options,
   };
   if (item) st.queue_item = item.id;
+  if (item || queueRun) st.queue_run = queueRun;
   if (part) st.part = part;
   fs.writeFileSync(path.join(d, 'log.md'), `# collab task: ${id}\nproject: ${dir}\n`);
   addEntry(d, st, 'implementer', 'brief', brief);
@@ -2753,6 +2852,12 @@ function cmdInit(args) {
   if (item) out(`from queue: #${item.id}${part ? ` (${partLabel(part)})` : ''} (${queueCount(dir)} more waiting for this project)`);
   out(`state:   ${d}`);
   out(`scratch: ${scratchDir(d)}  (message drafts, notes, logs: never in the project)`);
+  // Drafts from before a task existed are of no use once they are a week old (this task's own
+  // brief file is kept, whatever its age).
+  const stale = oldDrafts(DRAFT_KEEP_DAYS, opts.file);
+  let swept = 0;
+  for (const p of stale) { try { fs.rmSync(p, { recursive: true, force: true }); swept += 1; } catch { /* in use: the next init tries again */ } }
+  if (swept) out(`drafts:  deleted ${swept} draft file(s) older than ${DRAFT_KEEP_DAYS} days from ${DRAFTS}`);
   out(`reviewer: /collab review ${id}  (Codex: $collab review ${id}; OpenCode: "use the collab skill to review task ${id}"): tell the user, so the reviewer joins this task`);
   if (plan) out("Next: write a plan (no code yet), then 'collab submit implementer plan' with it on stdin.");
   else out("Next: implement, then 'collab submit implementer ready' with your summary on stdin.");
@@ -3458,7 +3563,7 @@ function cmdQueue(args) {
   const [sub = 'list', ...rest] = args;
   const firstLine = (t) => t.split('\n').find((l) => l.trim()) || '';
   const show = (it) => {
-    const bits = [...(it.part ? [partLabel(it.part)] : []), ...describeOpts(it.options)];
+    const bits = [...(it.part ? [partLabel(it.part)] : []), ...(it.run ? [`run of ${it.run}`] : []), ...describeOpts(it.options)];
     return `#${it.id}  [${path.basename(it.project_dir)}]  ${[...firstLine(it.text)].slice(0, 70).join('')}${bits.length ? `\n        ${bits.join(' · ')}` : ''}`;
   };
 
@@ -3481,27 +3586,44 @@ function cmdQueue(args) {
     const dir = path.resolve(opts.dir || process.cwd());
     if (!fs.existsSync(dir)) die(`no such directory: ${dir}`);
     const text = words.length && !opts.file ? `${words.join(' ')}\n` : readBody(opts.file);
+    // Queued while a run is open in this project: part of that run, so its implementer takes it
+    // after the current task. Queued at any other time: the project's backlog.
+    const run = openRunTask(dir);
     const res = withQueue((q) => {
-      const item = { id: q.next_id, added_at: nowIso(), project_dir: realDir(dir), text, options: normTaskOpts(opts) };
+      const item = { id: q.next_id, added_at: nowIso(), project_dir: realDir(dir), text, options: normTaskOpts(opts), ...(run ? { run: run.id } : {}) };
       q.next_id += 1;
       if (opts.first) q.items.unshift(item); else q.items.push(item);
       return { item, position: q.items.indexOf(item) + 1, waiting: forProject(q, dir).length };
     });
-    out(`queued #${res.item.id} at position ${res.position} (${res.waiting} waiting for ${path.basename(dir)})`);
+    out(`queued #${res.item.id} at position ${res.position} (${res.waiting} waiting for ${path.basename(dir)})${run ? `; part of the run of ${run.id}` : ''}`);
     return;
   }
 
   if (sub === 'next') {
     const { opts } = takeOpts(rest, { values: { '--dir': 'dir' } });
     const dir = path.resolve(opts.dir || process.cwd());
-    const items = forProject(readQueue(), dir);
+    // Pinned to an approved task whose run is open (the implementer after a DONE): that run's
+    // tasks only. Otherwise the project's whole queue.
+    const q = readQueue();
+    const run = pinnedRun(dir);
+    const { mine: items, others } = run ? runQueue(run, q) : { mine: forProject(q, dir), others: [] };
     if (!items.length) {
-      out(`the queue has no task for ${dir}`);
+      if (others.length) {
+        out(`the queue has no task for this run (${run.id})`);
+        out(`${others.length} other task(s) are queued for this project, not part of this run (queued outside it, for other work): don't start or offer them. `
+          + `'collab -t ${run.id} end' lists them for the user; a later '/collab implement' without a task takes them.`);
+      } else out(`the queue has no task for ${dir}`);
       exit(EXIT_EMPTY);
     }
     const it = items[0];
-    out(`NEXT QUEUED TASK #${it.id} (1 of ${items.length} for this project)`);
+    out(`NEXT QUEUED TASK #${it.id} (1 of ${items.length} for this ${run ? 'run' : 'project'})`);
     out(`project: ${it.project_dir}`);
+    if (others.length) out(`others:  ${others.length} more queued for this project, not part of this run (left for the user)`);
+    const branch = it.options && it.options.branch;
+    const cur = branch ? currentBranch(dir) : '';
+    if (branch && cur && branch !== cur) {
+      out(`OTHER BRANCH: ${branch} (current: ${cur}): this task was queued for another branch, so it is probably not part of what you are working on.`);
+    }
     if (it.part) out(`split:   ${partLabel(it.part)} (queued by the implementer; don't split it again)`);
     out(`options: ${describeOpts(it.options).join(' · ') || 'none'}`);
     if (it.held) out(`HELD: ${it.held}, so this part may build on unfinished work.`);
@@ -3521,17 +3643,23 @@ function cmdQueue(args) {
     out('----- task -----');
     process.stdout.write(it.text.endsWith('\n') ? it.text : `${it.text}\n`);
     out('----- end -----');
-    out("Start it with 'collab init <slug> --from-queue' (brief on stdin); skip it with 'collab queue skip'.");
+    // The start command keeps the entry point: pinned continues the run, unpinned is queue mode.
+    out(`Start it with 'collab ${run ? `-t ${run.id} ` : ''}init <slug> --from-queue --item ${it.id}' (brief on stdin); skip it with 'collab queue skip ${it.id}'.`);
     return;
   }
 
   if (sub === 'skip') {
-    const { opts } = takeOpts(rest, { values: { '--dir': 'dir' } });
+    // 'queue skip N' drops the task 'queue next' showed; without N, the one it would show.
+    const { opts, rest: pos } = takeOpts(rest, { values: { '--dir': 'dir' } });
     const dir = path.resolve(opts.dir || process.cwd());
+    const want = pos[0] === undefined ? null : toSecs(pos[0]);
+    const run = pinnedRun(dir);
     const it = withQueue((q) => {
-      const i = q.items.findIndex((x) => sameProject(x.project_dir, realDir(dir)));
-      return i < 0 ? null : q.items.splice(i, 1)[0];
+      const all = forProject(q, dir);
+      const x = want === null ? (run ? runQueue(run, q).mine : all)[0] : all.find((y) => y.id === want);
+      return x ? q.items.splice(q.items.indexOf(x), 1)[0] : null;
     });
+    if (!it && want !== null) die(`queued task #${want} is not in the queue for ${dir} (see 'collab queue')`);
     if (!it) { out(`the queue has no task for ${dir}`); exit(EXIT_EMPTY); }
     out(`skipped #${it.id}: ${firstLine(it.text)}`);
     return;
@@ -3797,11 +3925,7 @@ async function cmdClean(args) {
     out(`  ${id.padEnd(45)} ${st.status.padEnd(10)} ${fmtDur(now - st.updated_epoch)} ago`);
   }
   // Drafts written before a task existed (briefs, queue texts): kept for a day, then cleaned too.
-  let drafts = [];
-  try {
-    drafts = fs.readdirSync(DRAFTS).map((f) => path.join(DRAFTS, f))
-      .filter((p) => Date.now() - fs.statSync(p).mtimeMs > Math.max(days, 1) * 86400000);
-  } catch { /* no drafts folder */ }
+  const drafts = oldDrafts(Math.max(days, 1));
   if (drafts.length) out(`  ${drafts.length} draft file(s) in ${DRAFTS} older than ${Math.max(days, 1)} day(s)`);
   if (!victims.length && !drafts.length) { out(`nothing to clean (${active} active task(s) kept)`); return; }
   out(`${victims.length} finished task(s) above; ${active} active task(s) are never touched.`);
@@ -3822,10 +3946,52 @@ async function cmdClean(args) {
   out(`deleted ${victims.length} task(s)${drafts.length ? ` and ${drafts.length} draft file(s)` : ''}`);
 }
 
+// When a draft last changed: a folder counts as the newest thing in it.
+function draftMtime(p) {
+  const s = fs.lstatSync(p);
+  if (!s.isDirectory()) return s.mtimeMs;
+  return Math.max(s.mtimeMs, ...fs.readdirSync(p).map((f) => draftMtime(path.join(p, f))));
+}
+
+// The entries of the shared drafts folder that last changed more than `days` ago, without `keep`
+// (a path, e.g. the brief file an init was given) or the folder it is in.
+function oldDrafts(days, keep) {
+  const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+  const kept = keep ? real(keep) : null;
+  let names = [];
+  try { names = fs.readdirSync(DRAFTS); } catch { /* no drafts folder */ }
+  return names.map((f) => path.join(DRAFTS, f)).filter((p) => {
+    try {
+      if (Date.now() - draftMtime(p) <= days * 86400000) return false;
+      // Neither the kept file nor a folder that holds it.
+      const r = real(p);
+      return !(kept && (kept === r || kept.startsWith(r + path.sep)));
+    } catch { return false; }
+  });
+}
+
 // Where agents keep files that only exist for the handoff (message drafts, notes, logs), so they
 // never end up in the project or the system temp folder: the task's own scratch folder (deleted
 // with the task), or the shared drafts folder while no task is active yet (e.g. for a brief).
-function cmdScratch() {
+// 'scratch --new <slug>' prints a path for a brief written before 'init': in the drafts folder, and
+// new every time, so a draft is never written over (or mistaken for) an earlier task's. The file
+// is not created: the agent writes it.
+function cmdScratch(args = []) {
+  const { opts, rest } = takeOpts(args, { values: { '--new': 'fresh' } }, { strict: true });
+  const usage = 'usage: collab scratch [--new <slug>]';
+  if (rest.length) die(usage);
+  if (opts.fresh !== undefined) {
+    const slug = opts.fresh.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    if (!slug) die(usage);
+    fs.mkdirSync(DRAFTS, { recursive: true });
+    // The random part keeps two agents asking in the same second, before either has written
+    // its file, on different paths.
+    let file;
+    do file = path.join(DRAFTS, `${slug}-${localStamp()}-${crypto.randomBytes(3).toString('hex')}-brief.md`);
+    while (fs.existsSync(file));
+    out(file);
+    return;
+  }
   const id = TASK_OVERRIDE || process.env.COLLAB_TASK || latestTask(process.cwd());
   const d = id && path.join(TASKS, id);
   if (d && fs.existsSync(statePath(d)) && (TASK_OVERRIDE || !isTerminal(readState(d).status))) {
@@ -4200,12 +4366,18 @@ function cmdEnd(args) {
   if (pre.ended) die(`the run already ended after ${pre.id}`);
   // Queued tasks that would start on their own mean the work isn't done. Ones that wait for the
   // user's go-ahead (--confirm, or held after an earlier part failed) stay queued for later.
-  const queued = forProject(readQueue(), pre.project_dir);
+  // Only this run's queued tasks count: the project's other queued tasks are not its work, so
+  // they never hold up the end; the report lists them for the user.
+  const { mine: queued, others } = runQueue(pre);
   const waiting = queued.filter((it) => !(it.options && it.options.confirm));
-  if (waiting.length) die(`${waiting.length} queued task(s) still waiting for this project: start them, or remove them with 'collab queue skip' / 'queue rm'`);
+  if (waiting.length) die(`${waiting.length} queued task(s) of this run still waiting: start them ('collab -t ${pre.id} queue next'), or remove them with 'collab queue skip' / 'queue rm'`);
   let body = readBody(opts.file, "'collab end' needs a final report ('## Final report': what was delivered, task by task; anything left for the user), piped on stdin (e.g. a heredoc) or passed with --file PATH");
   if (queued.length) {
     body += `\n## Left in the queue for your go-ahead\n${queued.map((it) => `- #${it.id}: ${headline(it.text)}`).join('\n')}\n`;
+  }
+  if (others.length) {
+    body += "\n## Also queued for this project, not part of this run\nNot started: '/collab implement' without a task takes them.\n"
+      + `${others.map((it) => `- #${it.id}: ${headline(it.text)}${it.options && it.options.branch ? ` (branch ${it.options.branch})` : ''}`).join('\n')}\n`;
   }
 
   const prev = ids.slice(0, -1).map((id) => readState(path.join(TASKS, id))).reduce((at, t, i) => (t.ended ? i : at), -1);
@@ -4229,7 +4401,7 @@ function cmdEnd(args) {
   });
   notify(`${st.id}: work complete`, { silent: endSounded });
   pushPhone(st, `Work complete: ${run.length} task(s). 'collab show' has the final report.`, { priority: 'high' });
-  out(`ended the run after ${st.id}: ${run.length} task(s), ${decisions.length} recorded decision(s)${queued.length ? `, ${queued.length} queued task(s) left for the user's go-ahead` : ''}. A reviewer in 'join --after' stops now.`);
+  out(`ended the run after ${st.id}: ${run.length} task(s), ${decisions.length} recorded decision(s)${queued.length ? `, ${queued.length} queued task(s) left for the user's go-ahead` : ''}${others.length ? `, ${others.length} other queued task(s) listed` : ''}. A reviewer in 'join --after' stops now.`);
 }
 
 // --- watch ------------------------------------------------------------------
@@ -4575,15 +4747,19 @@ ${B}TASK OPTIONS${R} ${D}(for queue add, init, or /collab implement …)${R}
   --max-rounds N · --first    Round limit · put it at the front of the queue
 
 ${B}USED BY THE AGENTS${R} ${D}(the skill runs these for you)${R}
-  ${C}init${R} <slug> [options] [--from-queue [--confirmed "answer"]]
-                              Start a task (brief on stdin or --file)
-  ${C}queue next${R} · ${C}queue skip${R}     Show / drop the next queued task for this project
+  ${C}init${R} <slug> [options] [--from-queue [--item N] [--confirmed "answer"]]
+                              Start a task (brief on stdin or --file; a file older than 1 h
+                              is refused unless --old-file-ok)
+  ${C}queue next${R} · ${C}queue skip${R} [N] Show / drop the next queued task for this project; with -t <an
+                              approved task>, the next one of that task's run only
   ${C}queue split${R} [--reason TEXT] Implementer: split the current task (parts on stdin, separated
                               by '=== part ===' lines); part 1 stays, the rest queue next
   ${C}check${R}                       Run the task's --check command
   ${C}verify${R}                      Implementer: is the tree still the approved one? (before a --commit commit)
-  ${C}scratch${R}                     Folder for message drafts, notes and logs (the task's own, or
-                              a shared drafts folder before 'init'); never write them in the project
+  ${C}scratch${R} [--new SLUG]        Folder for message drafts, notes and logs (the task's own, or
+                              a shared drafts folder before 'init'); never write them in the project.
+                              --new: a fresh, unique path in the drafts folder for a brief
+                              written before 'init'
   ${C}join${R} [--after ID] [--force]   Reviewer: wait until a task exists in this folder's project (or
                               the -t task), print its brief; with --after (the task it just
                               finished), stop when its run ends; a -t task that is already

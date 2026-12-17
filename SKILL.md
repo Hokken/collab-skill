@@ -81,7 +81,7 @@ contains this SKILL.md; its name may be `Collab` or `collab`). Run `collab help`
     time; collab keeps its own copy of every message.
     Windows PowerShell 5.1 mangles non-ASCII text piped into programs; in PowerShell 7, piping
     a single-quoted here-string (`@' … '@ | collab …`) also works.
-  - `init` and `note` accept `--file` too.
+  - `init` and `note` accept `--file` too (for `init`, see *Files you write*: a new file every time).
 - In PowerShell, read a command's exit code from `$LASTEXITCODE`.
 - Exit codes: `0` = OK / your turn, `10` = task finished (DONE, ESCALATED, ABORTED, STALLED),
   `11` = wait timed out and it's still not your turn (just run the same command again;
@@ -89,7 +89,8 @@ contains this SKILL.md; its name may be `Collab` or `collab`). Run `collab help`
   `12` = submit refused because a note for you (from the user, or from the other agent) is not
   acknowledged as `Note #N` in your message (see *Notes*),
   `13` = the other agent looks unresponsive (see below),
-  `14` = submit refused because the task's `--check` failed, `15` = the queue is empty,
+  `14` = submit refused because the task's `--check` failed, `15` = the queue is empty (after a
+  DONE: it has no task for this run),
   `16` = the user has to choose and you present it: the other agent asked, or (implementer only)
   the round limit was reached (see *Decisions for the user*), `17` = the project files changed
   since the implementer's handoff (a refused `approve` or `changes`) or since the approval
@@ -110,10 +111,17 @@ contains this SKILL.md; its name may be `Collab` or `collab`). Run `collab help`
 
 - **Handoff-only files** (message drafts, notes to yourself, command logs) go in the **scratch
   folder**: `init` and `join` print it as `scratch:`, and `collab scratch` prints it any time
-  (before `init`, it is a shared drafts folder; use that one for the brief). **Never** put them in
+  (before `init`, it is a shared drafts folder). **Never** put them in
   the project (not even in a plans or docs folder) or in the system temp folder. Collab already
   keeps every brief, summary and review in the task's log, and deletes the scratch folder with
   the task.
+- **A brief you pass with `--file`** goes in a new file every time: run
+  `collab scratch --new <short-slug>` and write the brief to the path it prints (a fresh, unique
+  file in the drafts folder). Never reuse a name there, such as `brief.md` or an earlier task's
+  file: every project's agents share that folder, and if writing over an old file fails, `init`
+  would start the task with the old brief. `init --file` therefore refuses (exit 1, nothing
+  started) a file last written more than an hour ago: write the brief to a fresh path and run it
+  again. Add `--old-file-ok` only when the user gave you that older file as the brief.
 - **Deliverable documents** (a plan, an investigation, a verification checklist) are part of
   the work. They go where the brief's `## Deliverables` line says, and nowhere else.
 
@@ -318,11 +326,13 @@ you to stop, they will interrupt you.
      commit the task's changes (in each repo you changed, on the current branch, with a message
      summarising the task; never push). On exit 17 (files changed after the approval) or 1 (no
      approved tree recorded), don't commit: tell the user, then carry on. Post a one-line status as
-     plain text (**don't end your turn**), then run `collab queue next`. If it shows a task, start
-     it (see *Queued tasks*) and continue the loop. If the queue is empty (exit 15), check the
-     user's original request (and any plan it points to). If some of it is still not done, start
-     the next part with `collab init` and continue. Only when **all** of it is done, run
-     `collab -t <id> end` with a final report on stdin or `--file`:
+     plain text (**don't end your turn**), then run `collab -t <id> queue next`, **with `-t`**: pinned
+     to the task that just finished, it shows only the queued tasks of this run (the parts of a
+     split, tasks queued while the run was going; the whole queue only when the run was started
+     from it). If it shows a task, start it (see *Queued tasks*) and continue the loop. If it has
+     none (exit 15), check the user's original request (and any plan it points to). If some of it
+     is still not done, start the next part with `collab init` and continue. Only when **all** of it
+     is done, run `collab -t <id> end` with a final report on stdin or `--file`:
      ```
      ## Final report
      what was delivered, task by task; anything left for the user (manual steps, follow-ups)
@@ -330,10 +340,18 @@ you to stop, they will interrupt you.
      The CLI appends each task's last *Closeout*, the reviewer's *For the user* briefings, every
      answer the user gave and every *Decisions taken* section of the run, and stops the reviewer.
      Then stop, and give the user that report (`collab -t <id> show`), all of it included.
+   - **Queued tasks that are not part of the run are not your next step.** The queue belongs to
+     the project folder, so it can hold tasks the user queued earlier for other work (another
+     branch, another day). The DONE output and `queue next` only count them ("N other task(s)…
+     not part of this run"). Don't start them, don't offer them, and don't ask the user about
+     them: `end` lists them in the final report, and the user starts them with `/collab implement`
+     and no task. Start one only if the user asks for it themselves, and then pinned to the task
+     that just finished, `collab -t <id> init <slug> --from-queue --item <N>`: the pin keeps it
+     to that one task, so the rest of the queue still isn't yours.
    - **Never stop after a DONE without `end`.** If you stop for any other reason (the user says
      stop, you can't keep waiting), still run `collab -t <id> end` with a report of what is done
      and what is left (it frees the reviewer waiting in `join --after`). If `end` is refused, act on
-     its message: queued tasks → ask the user whether to start or remove them; "not the latest
+     its message: queued tasks of this run → ask the user whether to start or remove them; "not the latest
      task" → the run continued in that task, so end it from there once it is DONE. If you still
      can't end, tell the user the reviewer is still waiting and what blocks the end (the queued
      tasks, or the newer task to finish and end).
@@ -345,17 +363,26 @@ you to stop, they will interrupt you.
 
 The user can queue tasks ahead of time with `collab queue add "…"`. Each queued task belongs to
 the project folder it was added from. `collab queue next` shows the first one for the current
-folder, with its options.
+folder, with its options. After a DONE you run it as `collab -t <id> queue next`, which shows only
+the tasks of your run (see step 5 of the implementer loop).
+
+An **OTHER BRANCH** line is a warning, not a question for the user: the task was queued for a
+branch other than the one you are working on. Start it as any queued task, switching to its
+branch as its options say; only **CONFIRM FIRST** means asking the user.
 
 1. If the output says **CONFIRM FIRST**, ask the user before starting: start, skip, or stop.
    If it also says **HELD**, an earlier part of the same split task didn't get approved. Say so
    in your question.
    (Claude Code: AskUserQuestion; OpenCode: the `question` tool; Codex: plain text, then end your turn.) *Skip* runs
-   `collab queue skip` and moves on to the next one. *Stop* leaves it queued for later: if the
+   `collab queue skip <N>` and moves on to the next one. *Stop* leaves it queued for later: if the
    last task was approved, run `collab end` as in step 5 of the implementer loop (it lists the
    task under *Left in the queue*), then stop.
-2. Turn the task text into a brief as usual, then start it with
-   `collab init <short-slug> --from-queue` (brief on stdin or `--file`). This removes the task
+2. Turn the task text into a brief as usual, then start it with **the command `queue next`
+   printed**: `collab init <short-slug> --from-queue --item <N>` when you took it with no task
+   given, `collab -t <id> init <short-slug> --from-queue --item <N>` after a DONE (the `-t` is the
+   task that just finished: it keeps the new task in your run; without it the run would take
+   over the whole project queue). Brief on stdin or `--file`; `--item` names the task you were
+   shown, and `collab queue skip <N>` drops that one. This removes the task
    from the queue and applies its options. The CLI adds the queued text itself to the brief, so
    leave `## Request` out. Pin the new task id with `-t`. For a CONFIRM FIRST
    task, add `--confirmed "<the user's answer>"`. The CLI refuses without it, and records the

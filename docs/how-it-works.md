@@ -96,7 +96,8 @@ task of that project, both from one list of the project's tasks:
 
 While a run is open (its newest task `DONE`, no `end` yet), the `DONE` output of `approve`, `wait`
 and `answer` names each agent's next command in two `NEXT (reviewer)` / `NEXT (implementer)` lines
-(`join --after <task>`; `queue next`, then `collab -t <task> end`), `status` prints a `run:` line
+(`join --after <task>`; for the implementer `collab -t <task> queue next` when the run has queued
+tasks, otherwise the rest of the request, then `collab -t <task> end`), `status` prints a `run:` line
 (still open, continued in a later task, or ended) and `collab watch` shows `run open`. For an older
 `DONE` task whose run continued, the reviewer line stays and the implementer line names the later
 task; once the run ended, neither is printed. So they never point at an `end` that would be refused. `collab abort` on a `DONE` task is refused (exit 1, naming `collab -t <task> end` when the
@@ -132,11 +133,43 @@ previous `end` in that project.
   has one reviewer: `join` writes `tasks/<id>/reviewer.seen`, whose mtime the reviewer's `wait`,
   `progress` and `submit` refresh. While it is live (within `COLLAB_IDLE_SECS`, or the reviewer
   holds the turn and isn't idle), another `join` is refused (exit 1); `join --force` takes over.
-- `collab queue next` shows the first item for the current folder. `collab init <slug> --from-queue`
-  removes it and applies its options (flags given to `init` override them).
-- When a task ends `DONE` and more items are waiting, `wait`, `answer` and the reviewer's `approve`
-  print a `QUEUE:` line. The implementer starts the next item, and the reviewer, as after every
-  `DONE`, runs `collab join --after <task>` (see *Runs*).
+- `collab queue next` shows the first item for the current folder and prints the commands for it:
+  `collab init <slug> --from-queue --item N` removes that item and applies its options (flags
+  given to `init` override them), `collab queue skip N` drops it. Without `--item` / `N` they take
+  the item `queue next` would show.
+- **The queue belongs to the project, a run takes only its own items.** An item is part of a run
+  when it is a part of a split task (`part.parent`), or was queued while the run was open: `queue
+  add` then stores `run` (the project's active task, or its `DONE` task while no `end` followed
+  and it changed less than `COLLAB_STALL_SECS` ago, so an abandoned run claims nothing) and says
+  `part of the run of <task>`. Everything else is the project's backlog. A run is the newest task
+  and the `DONE`, not ended tasks right before it.
+  - `collab -t <task> queue next` (or `skip`), pinned to the `DONE` task where the run stands,
+    sees the run's items only; with none it exits 15 and counts the others. Unpinned (the user, or
+    `/collab implement` without a task) it sees the whole project queue, as does a pin on any
+    other task.
+  - `init --from-queue` has the same two entry points, told apart by the same pin, and `queue
+    next` prints the matching command. Unpinned, it is the queue-mode start (`/collab implement`
+    without a task): the task's run works through the whole project queue (`queue_run: true` in
+    `state.json`), whatever an earlier run left open or tagged. Pinned,
+    `collab -t <DONE task> init <slug> --from-queue [--item N]` continues that task's run and
+    keeps its `queue_run`: for the run's next item, and for one backlog item the user asked for
+    (asking for one item is not asking for the backlog). A plain `init` after the `DONE` of a
+    queue-mode run keeps `queue_run` too (pinned, or within `COLLAB_STALL_SECS`). For such a
+    run every queued item of the project is its own. A `state.json` without `queue_run` counts as
+    one when the task came from the queue and is not a split part.
+  - Without `--item`, a pinned `init --from-queue` takes the run's first item (exit 1 when it has
+    none) and an unpinned one the project's first.
+  - `collab end` is refused only while an item of the run without `--confirm` waits. The report
+    lists the run's `--confirm` items under *Left in the queue for your go-ahead* and the backlog
+    under *Also queued for this project, not part of this run*.
+- `queue next` prints `OTHER BRANCH: <branch> (current: <branch>)` when the item's `--branch`
+  differs from the branch work is on: the `--branch` of the project's active or `DONE`-not-ended
+  task, else the branch checked out in the folder. It is a warning only (exit 0): the item starts
+  like any other, and only `--confirm` items need the user's go-ahead.
+- When a task ends `DONE`, `wait`, `answer` and the reviewer's `approve` print a `QUEUE:` line for
+  the run's waiting items (the implementer starts the next one) and another for the project's
+  other queued items, which are information only: the implementer neither starts nor offers them.
+  The reviewer, as after every `DONE`, runs `collab join --after <task>` (see *Runs*).
   Any other ending (`ESCALATED`, `STALLED`, `ABORTED`) pauses the queue.
 - `collab queue split` (implementer, once, before its first `plan` or `ready`) splits the current
   task. The parts come on stdin, separated by `=== part ===` lines. Part 1 stays the current task
@@ -334,7 +367,7 @@ Agents branch on these, so they are part of the protocol:
 | `12` | submit refused: a note for you is not acknowledged (`Note #N`) in your message |
 | `13` | the other agent looks unresponsive; ask the user whether to stop or keep waiting |
 | `14` | submit refused: the task's `--check` command failed |
-| `15` | the queue has no task for this project |
+| `15` | the queue has no task for this project (pinned to a `DONE` task: none for its run) |
 | `16` | the user has to decide (the other agent asked, or the round limit for the implementer) and you present it; show them the options, record the answer with `collab answer` |
 | `17` | the project files changed since the implementer's handoff (`approve` refused: inspect, then `approve --rereviewed`; `changes` refused: undo your own edits and submit again, or `changes --rereviewed` for changes that aren't yours) or since the approval (`collab verify`; don't commit) |
 
@@ -405,6 +438,21 @@ which `init` and `join` print and `collab scratch` returns. Before a task exists
 returns the shared `drafts/` folder instead. Neither is ever in the project. `collab clean` deletes
 a task's scratch folder with the task, and drafts older than a day. Documents that are part of the
 work go where the brief's `## Deliverables` line says.
+
+The drafts folder is shared by every project, so a brief written there must not meet an earlier
+task's file:
+
+- `collab scratch --new <slug>` prints a path in it that is new every time
+  (`<slug>-<YYYYMMDD-HHMMSS>-<random>-brief.md`, so two agents asking in the same second get
+  different paths). It doesn't create the file; the agent writes its brief there.
+- `collab init --file` refuses (exit 1, nothing started, a queued task stays queued) a file last
+  written more than an hour ago (`COLLAB_BRIEF_MAX_AGE_SECS`, `0`: no limit): it is usually an
+  earlier task's brief, left under the same name when writing the new one failed.
+  `--old-file-ok` accepts it. Only `init` checks this; a stale summary or plan is already caught
+  as identical to the previous one.
+- Every `collab init` deletes the drafts that last changed more than 7 days ago (a folder counts
+  as the newest file in it) and says how many; the brief file it was given is kept, and so is a
+  drafts subfolder that holds it.
 
 ## On disk
 

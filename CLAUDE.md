@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Collab is an agent skill plus a CLI that lets two coding agents (e.g. Claude Code and Codex CLI) run an
 autonomous implementer ⇄ reviewer loop. The whole product is two files:
 
-- `bin/collab.js`: the `collab` CLI (~1400 lines, single file). It owns the shared state and enforces the protocol.
+- `bin/collab.js`: the `collab` CLI (~4700 lines, single file). It owns the shared state and enforces the protocol.
 - `SKILL.md`: the prose instructions every agent follows, for both roles. Agents only talk to each other through the CLI.
 
 Outside the protocol, `bin/collab-up.js` (`collab-up`) opens the Claude code / Codex / collab watch /
@@ -94,7 +94,10 @@ CI (`.github/workflows/test.yml`) runs `npm test` on ubuntu/macos/windows × Nod
   for `diff --since-review`.
 - **Scratch**: agents keep handoff-only files in `tasks/<id>/scratch/` (`scratchDir`, printed by
   `init`/`join`, returned by `collab scratch`), or in `$COLLAB_HOME/drafts/` before a task exists.
-  `cmdClean` deletes drafts older than a day.
+  `cmdClean` deletes drafts older than a day, and every `cmdInit` those older than `DRAFT_KEEP_DAYS`
+  (`oldDrafts`, a folder aged by its newest file via `draftMtime`; the init's own `--file` and a folder holding it are kept).
+  `scratch --new <slug>` prints a fresh brief path in drafts (stamp + random part, never created by the CLI), and
+  `init --file` refuses a file older than `BRIEF_MAX_AGE` (`COLLAB_BRIEF_MAX_AGE_SECS`, 1 h) without `--old-file-ok`.
 - **Queue**: `$COLLAB_HOME/queue.json`, edited via `withQueue`; items are filtered by project folder
   (`realDir`). `init --from-queue` pops an item and applies its options (`TASK_OPTS`/`normTaskOpts`).
   It also quotes the item's text in the brief (not for a split part); other briefs carry the user's words in `## Request` (`init` prints a `request:` hint without it).
@@ -102,6 +105,14 @@ CI (`.github/workflows/test.yml`) runs `npm test` on ubuntu/macos/windows × Nod
   marker (`index`/`total`/`parent`) that `init --from-queue` copies into `state.part`. A task with a
   `part` can't be split again. When a part ends without approval, `holdParts` marks its later parts
   `confirm` + `held`, so they wait for the user.
+  The queue is per project, a run takes only its own items: split parts, and items `queue add` tagged
+  with `run` (`openRunTask`: the active task, or a fresh DONE-not-ended one). `runQueue(st)` splits the
+  project's items into `mine`/`others` over `runChain(st)`; a run that started from the backlog
+  (`state.queue_run`, `worksQueue`; set by an unpinned `init --from-queue`, the queue-mode start; a
+  `-t <DONE task> init --from-queue` continues that run and keeps its value) owns all of them. A queue command pinned to the DONE task where the
+  run stands (`pinnedRun`) sees `mine` only; `doneLines` and `cmdEnd` (refused only for `mine` without
+  `confirm`) use the same split. `init --from-queue --item N` / `queue skip N` name the item shown.
+  `queue next` prints `OTHER BRANCH` when the item's `--branch` differs from `currentBranch(dir)`.
 - **Lessons**: a committed `.collab/lessons.md` in the project (`lessonsFile`: nearest one up to
   the git top level; `onDiskName` keeps an existing case variant that is the same file).
   `parseLessons` reads top-level bullets outside code fences and multi-line comments (metadata in

@@ -16,6 +16,7 @@ All optional, via environment variables:
 | `COLLAB_STALL_SECS` | `7200` | Hard stop when nobody answers |
 | `COLLAB_POLL_SECS` | `5` | How often a waiting agent checks for its turn |
 | `COLLAB_CHECK_TIMEOUT` | `1800` | Seconds before a `--check` command is stopped |
+| `COLLAB_BRIEF_MAX_AGE_SECS` | `3600` | `collab init --file` refuses a brief file last written longer ago than this, unless `--old-file-ok` (`0`: no limit) |
 | `COLLAB_NOTIFY` | `1` | `0` turns off desktop notifications (phone pushes only depend on `--phone`) |
 | `COLLAB_PHONE_URL` | | Where `--phone` pushes go, overriding `collab phone set` |
 | `COLLAB_SOUND` | | `0` turns off every sound and spoken sentence from the commands run with it, whatever the task or config says (agents never set it on a task's commands, only on their own test runs) |

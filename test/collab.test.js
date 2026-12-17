@@ -1442,16 +1442,306 @@ test('pairs in different projects keep to their own task', () => {
 
 test('DONE tells both agents when more queued tasks are waiting', () => {
   const s = sandbox();
-  s.run(['queue', 'add', 'next one']);
   s.run(['init', 'q1'], { input: 'b' });
+  const id = s.state().id;
+  // Queued during the run: the run's own next task.
+  assert.match(s.run(['queue', 'add', 'next one']).out, new RegExp(`part of the run of ${id}`));
   s.run(['submit', 'implementer', 'ready'], { input: 'v1' });
   let r = s.run(['submit', 'reviewer', 'approve'], { input: 'ok' });
   assert.equal(r.code, 10);
-  assert.match(r.out, /^QUEUE: 1 more task\(s\) waiting for this project/m);
+  assert.match(r.out, /^QUEUE: 1 more task\(s\) waiting for this run/m);
+  assert.ok(r.out.includes(`NEXT (implementer): run 'collab -t ${id} queue next' and follow what it says`), r.out);
   r = s.run(['wait', 'implementer', '--timeout', '1']);
   assert.match(r.out, /TASK FINISHED: DONE[\s\S]*QUEUE: 1 more/);
   s.run(['queue', 'clear']);
   assert.doesNotMatch(s.run(['wait', 'implementer', '--timeout', '1']).out, /QUEUE:/);
+});
+
+test('DONE: a task queued before the run is only named, never the next step', () => {
+  const s = sandbox();
+  assert.doesNotMatch(s.run(['queue', 'add', 'work for another branch']).out, /part of the run/);
+  s.run(['init', 'q1'], { input: 'b' });
+  const id = s.state().id;
+  s.run(['submit', 'implementer', 'ready'], { input: 'v1' });
+  const r = s.run(['submit', 'reviewer', 'approve'], { input: 'ok' });
+  assert.equal(r.code, 10);
+  assert.match(r.out, /^QUEUE: 1 other task\(s\) queued for this project, not part of this run: don't start or offer them; 'collab end' lists them for the user\.$/m);
+  assert.doesNotMatch(r.out, /more task\(s\) waiting/);
+  assert.doesNotMatch(r.out, /queue next/, 'nothing sends the implementer to the queue');
+  assert.ok(r.out.includes(`NEXT (implementer): if part of the user's request is still to do, start it with 'collab init'; once all of it is done, run 'collab -t ${id} end' with a final report.`), r.out);
+  assert.match(s.run(['-t', id, 'wait', 'reviewer', '--timeout', '1']).out, /QUEUE: 1 other task\(s\)/);
+});
+
+test('queue: after a DONE the run takes only its own queued tasks; the backlog waits for the user', () => {
+  const s = sandbox();
+  // The backlog: queued when no run was open, for other work.
+  s.run(['queue', 'add', '--confirm', '--branch', 'icons', 'earlier icon work']);
+  s.run(['queue', 'add', 'another queued task']);
+  s.run(['init', 'fixes'], { input: '## Request\n> fix the review comments\n' });
+  const a = s.state().id;
+  // Queued while the run is open: part of it, though it sits behind the backlog.
+  let r = s.run(['queue', 'add', 'follow-up of the fixes']);
+  assert.match(r.out, new RegExp(`queued #3 at position 3 \\(3 waiting for project\\); part of the run of ${a}`));
+  assert.match(s.run(['queue']).out, new RegExp(`follow-up of the fixes\\n +run of ${a}`));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(s.home, 'queue.json'), 'utf8')).items.filter((it) => it.run).length, 1);
+  approveCurrent(s);
+
+  // Pinned to the approved task (the implementer after a DONE): the run's task only.
+  r = s.run(['-t', a, 'queue', 'next']);
+  assert.equal(r.code, 0);
+  assert.match(r.out, /^NEXT QUEUED TASK #3 \(1 of 1 for this run\)/);
+  assert.match(r.out, /^others: {2}2 more queued for this project, not part of this run/m);
+  assert.doesNotMatch(r.out, /CONFIRM FIRST|OTHER BRANCH/);
+  assert.ok(r.out.includes(`Start it with 'collab -t ${a} init <slug> --from-queue --item 3' (brief on stdin); skip it with 'collab queue skip 3'.`), r.out);
+  // The same through $COLLAB_TASK. Without a pin (the user, or '/collab implement' with no task): the whole queue.
+  assert.match(s.run(['queue', 'next'], { env: { COLLAB_TASK: a } }).out, /TASK #3 \(1 of 1 for this run\)/);
+  assert.match(s.run(['queue', 'next']).out, /^NEXT QUEUED TASK #1 \(1 of 3 for this project\)/);
+  // The end is refused for the run's own task only.
+  assert.match(s.run(['-t', a, 'end'], { input: 'done' }).err, /1 queued task\(s\) of this run still waiting/);
+
+  // Pinned, a plain --from-queue continues the run: it never pops the backlog task in front.
+  r = s.run(['-t', a, 'init', 'follow', '--from-queue'], { input: 'b' });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /from queue: #3 /);
+  const b = s.state().id;
+  assert.equal(s.state().queue_run, false);
+  approveCurrent(s);
+
+  // Nothing of the run is left: exit 15, the backlog is only counted.
+  r = s.run(['-t', b, 'queue', 'next']);
+  assert.equal(r.code, 15);
+  assert.ok(r.out.includes(`the queue has no task for this run (${b})`), r.out);
+  assert.match(r.out, /2 other task\(s\) are queued for this project, not part of this run .*don't start or offer them\. 'collab -t \S+ end' lists them/);
+  assert.equal(s.run(['-t', b, 'queue', 'skip']).code, 15, 'a pinned skip never drops a backlog task');
+  // An earlier task of the run is not where the run stands: the whole queue, as without a pin.
+  assert.match(s.run(['-t', a, 'queue', 'next']).out, /1 of 2 for this project/);
+
+  // The backlog never holds up the end; the report lists it.
+  r = s.run(['-t', b, 'end'], { input: '## Final report\nfixes done\n' });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /2 task\(s\), 0 recorded decision\(s\), 2 other queued task\(s\) listed\./);
+  r = s.run(['-t', b, 'show']).out;
+  assert.match(r, /## Also queued for this project, not part of this run\nNot started: '\/collab implement' without a task takes them\.\n- #1: earlier icon work \(branch icons\)\n- #2: another queued task\n/);
+  assert.doesNotMatch(r, /Left in the queue for your go-ahead/);
+  // After the end the pin means nothing: the queue is there for the next '/collab implement'.
+  assert.match(s.run(['-t', b, 'queue', 'next']).out, /1 of 2 for this project/);
+});
+
+test('queue: a run started from the queue works through the backlog; parts and --item', () => {
+  const s = sandbox();
+  s.run(['queue', 'add', 'backlog one']);
+  s.run(['queue', 'add', 'backlog two']);
+  s.run(['queue', 'add', 'backlog three']);
+  assert.match(s.run(['queue', 'next']).out, /Start it with 'collab init <slug> --from-queue --item 1'/);
+  assert.equal(s.run(['init', 'x', '--item', '1'], { input: 'b' }).code, 1, '--item needs --from-queue');
+  assert.match(s.run(['init', 'x', '--from-queue', '--item', '9'], { input: 'b' }).err, /queued task #9 is not in the queue for /);
+  assert.equal(s.run(['init', 'one', '--from-queue', '--item', '1'], { input: 'b' }).code, 0);
+  const a = s.state().id;
+  assert.equal(s.state().queue_run, true);
+  // Split while it runs: the parts come first, and belong to the run.
+  s.run(['queue', 'split'], { input: 'part 1\n=== part ===\npart 2\n' });
+  approveCurrent(s);
+  let r = s.run(['-t', a, 'queue', 'next']);
+  assert.match(r.out, /^NEXT QUEUED TASK #4 \(1 of 3 for this run\)/, 'the backlog is this run\'s work');
+  assert.match(r.out, /part 2\/2/);
+  assert.doesNotMatch(r.out, /others:/);
+  assert.match(s.run(['-t', a, 'end'], { input: 'done' }).err, /3 queued task\(s\) of this run still waiting/);
+  assert.equal(s.run(['init', 'two', '--from-queue', '--item', '4'], { input: 'b' }).code, 0);
+  const b = s.state().id;
+  assert.equal(s.state().queue_run, true, 'a part keeps its run\'s way of using the queue');
+  approveCurrent(s);
+
+  // 'queue skip N' drops that task, whichever is first.
+  assert.match(s.run(['-t', b, 'queue', 'skip', '3']).out, /skipped #3: backlog three/);
+  assert.match(s.run(['-t', b, 'queue', 'skip', '3']).err, /queued task #3 is not in the queue/);
+  assert.match(s.run(['-t', b, 'queue', 'next']).out, /TASK #2 \(1 of 1 for this run\)/);
+
+  // A task from before 'queue_run' was recorded: from the queue and not a part means the same.
+  const f = path.join(s.taskDir(), 'state.json');
+  const st = JSON.parse(fs.readFileSync(f, 'utf8'));
+  delete st.queue_run;
+  fs.writeFileSync(f, JSON.stringify(st));
+  assert.equal(s.run(['-t', b, 'queue', 'next']).code, 15, 'an old part (no queue_run) does not work the backlog');
+  st.queue_item = 1;
+  delete st.part;
+  fs.writeFileSync(f, JSON.stringify(st));
+  assert.match(s.run(['-t', b, 'queue', 'next']).out, /TASK #2 \(1 of 1 for this run\)/);
+
+  // A further stage started with a plain init is still that run: the backlog stays its work.
+  assert.equal(s.run(['init', 'two-b'], { input: 'a further stage of two' }).code, 0);
+  const b2 = s.state().id;
+  assert.equal(s.state().queue_run, true);
+  assert.equal(s.state().queue_item, undefined);
+  approveCurrent(s);
+  assert.match(s.run(['-t', b2, 'queue', 'next']).out, /TASK #2 \(1 of 1 for this run\)/);
+  assert.match(s.run(['-t', b2, 'end'], { input: 'done' }).err, /1 queued task\(s\) of this run still waiting/);
+  // Not after an abandoned queue run (approved long ago, never followed up): a new request is its own run.
+  assert.equal(s.run(['init', 'later'], { input: 'b', env: { COLLAB_STALL_SECS: '0' } }).code, 0);
+  assert.equal(s.state().queue_run, undefined);
+});
+
+test('queue: one backlog task the user asks for during a run does not open the whole backlog', () => {
+  const s = sandbox();
+  s.run(['queue', 'add', 'chosen']);
+  s.run(['queue', 'add', 'unrelated']);
+  s.run(['init', 'direct'], { input: 'a direct request' });
+  const a = s.state().id;
+  approveCurrent(s);
+  // The user asks for #1: started pinned to the approved task, the run stays what it was.
+  let r = s.run(['-t', a, 'init', 'chosen', '--from-queue', '--item', '1'], { input: 'b' });
+  assert.equal(r.code, 0, r.err);
+  const b = s.state().id;
+  assert.equal(s.state().queue_item, 1);
+  assert.equal(s.state().queue_run, false);
+  r = approveCurrent(s);
+  assert.match(r.out, /QUEUE: 1 other task\(s\) queued for this project, not part of this run/);
+  assert.doesNotMatch(r.out, /queue next|more task\(s\) waiting/);
+  r = s.run(['-t', b, 'queue', 'next']);
+  assert.equal(r.code, 15, r.out);
+  assert.match(r.out, /1 other task\(s\) are queued for this project, not part of this run/);
+  // The same through $COLLAB_TASK, and for a run that keeps going.
+  s.run(['queue', 'add', '--first', 'chosen too'], { env: { COLLAB_STALL_SECS: '0' } });
+  assert.equal(s.run(['init', 'chosen2', '--from-queue', '--item', '3'], { input: 'b', env: { COLLAB_TASK: b } }).code, 0);
+  assert.equal(s.state().queue_run, false);
+  approveCurrent(s);
+  const c = s.state().id;
+  r = s.run(['-t', c, 'end'], { input: 'done' });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /3 task\(s\), 0 recorded decision\(s\), 1 other queued task\(s\) listed/);
+});
+
+test('queue: an unpinned --from-queue is queue mode, also after a run nobody ended', () => {
+  const s = sandbox();
+  s.run(['init', 'old'], { input: 'yesterday' });
+  const a = s.state().id;
+  approveCurrent(s);   // approved, never ended
+  s.run(['queue', 'add', 'one'], { env: { COLLAB_STALL_SECS: '0' } });
+  s.run(['queue', 'add', 'two'], { env: { COLLAB_STALL_SECS: '0' } });
+  // '/collab implement' with no task: the whole queue, whatever the old run left open.
+  assert.match(s.run(['queue', 'next']).out, /TASK #1 \(1 of 2 for this project\)/);
+  assert.equal(s.run(['init', 'one', '--from-queue', '--item', '1'], { input: 'b' }).code, 0);
+  assert.equal(s.state().queue_run, true);
+  const b = s.state().id;
+  const r = approveCurrent(s);
+  assert.match(r.out, /QUEUE: 1 more task\(s\) waiting for this run/);
+  assert.match(s.run(['-t', b, 'queue', 'next']).out, /TASK #2 \(1 of 1 for this run\)/);
+  assert.match(s.run(['-t', b, 'end'], { input: 'done' }).err, /1 queued task\(s\) of this run still waiting/);
+  // A pin on a task that is not where the run stands (an old id in $COLLAB_TASK) changes nothing.
+  assert.equal(s.run(['-t', a, 'init', 'two', '--from-queue'], { input: 'b' }).code, 0);
+  assert.equal(s.state().queue_run, true);
+});
+
+test('queue: the pin tells the two entry points apart, also when the first task carries an old run\'s tag', () => {
+  // A backlog task, a direct request, a follow-up queued in front during it (tagged), approved, no end.
+  const setup = () => {
+    const s = sandbox();
+    s.run(['queue', 'add', 'backlog']);
+    s.run(['init', 'direct'], { input: 'a direct request' });
+    const a = s.state().id;
+    assert.match(s.run(['queue', 'add', '--first', 'tagged follow-up']).out, /part of the run of/);
+    approveCurrent(s);
+    return { s, a };
+  };
+
+  // '/collab implement' with no task: the whole queue, though its first task belongs to that run.
+  let { s, a } = setup();
+  let r = s.run(['queue', 'next']);
+  assert.match(r.out, /^NEXT QUEUED TASK #2 \(1 of 2 for this project\)/);
+  assert.ok(r.out.includes("Start it with 'collab init <slug> --from-queue --item 2'"), r.out);
+  assert.equal(s.run(['init', 'tagged', '--from-queue', '--item', '2'], { input: 'b' }).code, 0);
+  assert.equal(s.state().queue_run, true);
+  let b = s.state().id;
+  assert.match(approveCurrent(s).out, /QUEUE: 1 more task\(s\) waiting for this run/);
+  assert.match(s.run(['-t', b, 'queue', 'next']).out, /TASK #1 \(1 of 1 for this run\)/);
+  assert.match(s.run(['-t', b, 'end'], { input: 'done' }).err, /1 queued task\(s\) of this run still waiting/);
+  // ...and a bare unpinned --from-queue is the same entry point.
+  ({ s, a } = setup());
+  assert.equal(s.run(['init', 'tagged', '--from-queue'], { input: 'b' }).code, 0);
+  assert.equal(s.state().queue_item, 2);
+  assert.equal(s.state().queue_run, true);
+
+  // The implementer of the direct run, pinned: its follow-up only, and the backlog stays out.
+  ({ s, a } = setup());
+  r = s.run(['-t', a, 'queue', 'next']);
+  assert.match(r.out, /^NEXT QUEUED TASK #2 \(1 of 1 for this run\)/);
+  assert.ok(r.out.includes(`Start it with 'collab -t ${a} init <slug> --from-queue --item 2'`), r.out);
+  assert.equal(s.run(['-t', a, 'init', 'tagged', '--from-queue', '--item', '2'], { input: 'b' }).code, 0);
+  assert.equal(s.state().queue_run, false);
+  b = s.state().id;
+  r = approveCurrent(s);
+  assert.match(r.out, /QUEUE: 1 other task\(s\) queued for this project, not part of this run/);
+  assert.doesNotMatch(r.out, /queue next/);
+  assert.equal(s.run(['-t', b, 'queue', 'next']).code, 15);
+  // Pinned with nothing of the run left: a bare --from-queue takes nothing from the backlog.
+  r = s.run(['-t', b, 'init', 'x', '--from-queue'], { input: 'b' });
+  assert.equal(r.code, 1);
+  assert.ok(r.err.includes(`the queue has no task for this run (${b})`), r.err);
+  assert.equal(s.run(['-t', b, 'end'], { input: 'done' }).code, 0);
+});
+
+test('queue: split parts stay the run\'s next tasks with a backlog; an abandoned run claims nothing', () => {
+  const s = sandbox();
+  s.run(['queue', 'add', 'backlog']);
+  s.run(['init', 'big'], { input: 'b' });
+  const a = s.state().id;
+  s.run(['queue', 'split'], { input: 'part 1\n=== part ===\npart 2\n=== part ===\npart 3\n' });
+  approveCurrent(s);
+  let r = s.run(['-t', a, 'queue', 'next']);
+  assert.match(r.out, /\(1 of 2 for this run\)[\s\S]*part 2\/3/);
+  assert.match(r.out, /others: {2}1 more queued/);
+  assert.equal(s.run(['-t', a, 'init', 'p2', '--from-queue'], { input: 'b' }).code, 0);
+  const b = s.state().id;
+  assert.equal(s.state().queue_run, false);
+  assert.match(fs.readFileSync(path.join(s.taskDir(), 'entries', '000-implementer-brief.md'), 'utf8'), /part 2\/3/);
+  approveCurrent(s);
+  assert.match(s.run(['-t', b, 'queue', 'next']).out, /\(1 of 1 for this run\)[\s\S]*part 3\/3/);
+  assert.match(s.run(['-t', b, 'end'], { input: 'done' }).err, /1 queued task\(s\) of this run still waiting/);
+
+  // The approved task was never followed up (no next task, no end): what is queued long after it
+  // is backlog, not that run's work.
+  r = s.run(['queue', 'add', 'much later'], { env: { COLLAB_STALL_SECS: '0' } });
+  assert.doesNotMatch(r.out, /part of the run/);
+  assert.match(s.run(['queue', 'add', 'right after the DONE']).out, new RegExp(`part of the run of ${b}`));
+  // After an end, an abort or an escalation no run is open: backlog again.
+  s.run(['-t', b, 'queue', 'skip']);
+  s.run(['-t', b, 'queue', 'skip']);
+  assert.equal(s.run(['-t', b, 'end'], { input: 'done' }).code, 0);
+  assert.doesNotMatch(s.run(['queue', 'add', 'after the end']).out, /part of the run/);
+});
+
+test('queue next flags a task queued for another branch', () => {
+  const s = sandbox();
+  gitRepo(s.project);
+  const cur = spawnSync('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: s.project, encoding: 'utf8' }).stdout.trim();
+  assert.ok(cur);
+  s.run(['queue', 'add', '--branch', 'feat/icons', 'icon work']);
+  s.run(['queue', 'add', '--branch', cur, 'same branch']);
+  s.run(['queue', 'add', 'no branch']);
+  // No task: compared with the branch that is checked out.
+  let r = s.run(['queue', 'next']);
+  assert.ok(r.out.includes(`OTHER BRANCH: feat/icons (current: ${cur}): this task was queued for another branch`), r.out);
+  assert.equal(r.code, 0, 'a warning, not a refusal');
+  s.run(['queue', 'skip', '1']);
+  assert.doesNotMatch(s.run(['queue', 'next']).out, /OTHER BRANCH/, 'the same branch');
+  s.run(['queue', 'skip']);
+  assert.doesNotMatch(s.run(['queue', 'next']).out, /OTHER BRANCH/, 'a task without --branch');
+  s.run(['queue', 'clear']);
+
+  // A running or approved task with --branch: that branch counts, whatever is checked out.
+  s.run(['init', 'ui', '--branch', 'feat/ui'], { input: 'b' });
+  s.run(['queue', 'add', '--branch', 'feat/icons', 'icon work']);
+  s.run(['queue', 'add', '--branch', 'feat/ui', 'more ui']);
+  approveCurrent(s);
+  const id = s.state().id;
+  r = s.run(['-t', id, 'queue', 'next']);
+  assert.ok(r.out.includes('OTHER BRANCH: feat/icons (current: feat/ui)'), r.out);
+  s.run(['-t', id, 'queue', 'skip']);
+  assert.doesNotMatch(s.run(['-t', id, 'queue', 'next']).out, /OTHER BRANCH/);
+
+  // Not a git repo and no task branch: nothing to compare with.
+  const t = sandbox();
+  t.run(['queue', 'add', '--branch', 'x', 'work']);
+  assert.doesNotMatch(t.run(['queue', 'next']).out, /OTHER BRANCH/);
 });
 
 test('DONE names each agent\'s next command; status, watch and abort know where the run stands', () => {
@@ -1461,7 +1751,7 @@ test('DONE names each agent\'s next command; status, watch and abort know where 
   s.run(['submit', 'implementer', 'ready'], { input: 'v1' });
   let r = s.run(['submit', 'reviewer', 'approve'], { input: 'ok' });
   assert.equal(r.code, 10);
-  const next = [`NEXT (reviewer): run 'collab join --after ${a}' (without -t)`, "NEXT (implementer): run 'collab queue next' and follow what it says", `run 'collab -t ${a} end' with a final report`];
+  const next = [`NEXT (reviewer): run 'collab join --after ${a}' (without -t)`, "NEXT (implementer): if part of the user's request is still to do, start it with 'collab init'", `run 'collab -t ${a} end' with a final report`];
   for (const n of next) assert.ok(r.out.includes(n), `approve: ${n}\n${r.out}`);
   assert.doesNotMatch(r.out, /QUEUE:/, 'empty queue: no QUEUE line, the NEXT lines still come');
   r = s.run(['-t', a, 'wait', 'implementer', '--timeout', '1']);
@@ -1587,7 +1877,7 @@ test('join --after follows the run to the next task and stops when the implement
   assert.match(s.run(['-t', a, 'end'], { input: 'all done' }).err, /not the latest task/);
   approveCurrent(s);
   s.run(['queue', 'add', 'one more']);
-  assert.match(s.run(['-t', b, 'end'], { input: 'all done' }).err, /1 queued task\(s\) still waiting/);
+  assert.match(s.run(['-t', b, 'end'], { input: 'all done' }).err, /1 queued task\(s\) of this run still waiting: start them \('collab -t b-stage-\S+ queue next'\)/);
   s.run(['queue', 'clear']);
   // A task waiting for the user's go-ahead (they said stop) doesn't block the end; it stays queued.
   s.run(['queue', 'add', '--confirm', 'Low priority: persona tweaks']);
@@ -1881,6 +2171,117 @@ test('scratch: drafts folder before init, the task folder after, cleaned with th
   assert.match(r.out, /deleted 1 task\(s\) and 1 draft file\(s\)/);
   assert.ok(!fs.existsSync(old) && fs.existsSync(fresh), 'only drafts older than a day go');
   assert.match(s.run(['clean', '-y']).out, /nothing to clean/);
+});
+
+test('init --file refuses an old brief file unless --old-file-ok', () => {
+  const s = sandbox();
+  const brief = path.join(s.root, 'brief.md');
+  fs.writeFileSync(brief, '## Goal\nan earlier task\n');
+  const past = new Date(Date.now() - 2 * 3600000);
+  fs.utimesSync(brief, past, past);
+  s.run(['queue', 'add', 'queued work']);
+
+  let r = s.run(['init', 'stale', '--from-queue', '--file', brief]);
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.err, /last written 2h0\dm ago/);
+  assert.match(r.err, /--old-file-ok/);
+  assert.match(r.err, /scratch --new/);
+  assert.equal(s.run(['list']).out.includes('stale-'), false, 'no task was started');
+  assert.match(s.run(['queue']).out, /queued work/, 'the queued task is still queued');
+
+  // The limit can be changed or switched off.
+  assert.equal(s.run(['init', 'stale', '--file', brief], { env: { COLLAB_BRIEF_MAX_AGE_SECS: '10800' } }).code, 0);
+  s.run(['abort']);
+  assert.equal(s.run(['init', 'stale', '--file', brief], { env: { COLLAB_BRIEF_MAX_AGE_SECS: '0' } }).code, 0);
+  s.run(['abort']);
+
+  r = s.run(['init', 'stale', '--file', brief, '--old-file-ok']);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(fs.readFileSync(path.join(s.taskDir(), 'entries', '000-implementer-brief.md'), 'utf8'), /an earlier task/);
+  s.run(['abort']);
+
+  // A file written just now, and a missing one (its own error, not an age).
+  fs.writeFileSync(brief, '## Goal\nthis task\n');
+  assert.equal(s.run(['init', 'fresh', '--file', brief]).code, 0);
+  s.run(['abort']);
+  r = s.run(['init', 'gone', '--file', path.join(s.root, 'nope.md')]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /cannot read/);
+});
+
+test('scratch --new prints a fresh path in the drafts folder each time', () => {
+  const s = sandbox();
+  const drafts = path.join(s.home, 'drafts');
+  const a = s.run(['scratch', '--new', 'Dark Mode!']).out.trim();
+  assert.equal(path.dirname(a), drafts);
+  assert.match(path.basename(a), /^dark-mode-\d{8}-\d{6}-[0-9a-f]{6}-brief\.md$/);
+  assert.ok(fs.existsSync(drafts) && !fs.existsSync(a), 'the folder exists, the file is left to the agent');
+  fs.writeFileSync(a, '## Goal\nx\n');
+  // Same slug again, several times within the same second and before any of them is written
+  // (two agents asking at once): a different path each time.
+  const more = [1, 2, 3, 4].map(() => s.run(['scratch', '--new', 'dark-mode']).out.trim());
+  assert.equal(new Set([a, ...more]).size, 5, more.join('\n'));
+  assert.ok(more.every((p) => path.dirname(p) === drafts && !fs.existsSync(p)));
+
+  // Also during an active task: a brief for the next one never lands in this task's folder.
+  assert.equal(s.run(['init', 'dm', '--file', a]).code, 0);
+  assert.equal(path.dirname(s.run(['scratch', '--new', 'next']).out.trim()), drafts);
+
+  for (const args of [['scratch', '--new'], ['scratch', '--new', '!!!'], ['scratch', 'extra'], ['scratch', '--nope']]) {
+    assert.equal(s.run(args).code, 1, args.join(' '));
+  }
+});
+
+test('init deletes drafts older than a week, and keeps the rest', () => {
+  const s = sandbox();
+  const drafts = path.join(s.home, 'drafts');
+  fs.mkdirSync(path.join(drafts, 'old-dir'), { recursive: true });
+  fs.mkdirSync(path.join(drafts, 'live-dir'));
+  const age = (p, days) => { const t = new Date(Date.now() - days * 86400000); fs.utimesSync(p, t, t); };
+  const mk = (name, days) => { const p = path.join(drafts, name); fs.writeFileSync(p, '## Goal\nx\n'); age(p, days); return p; };
+  const old = mk('old-brief.md', 8);
+  const recent = mk('recent-brief.md', 6);
+  const mine = mk('mine-brief.md', 30);
+  mk(path.join('old-dir', 'a.md'), 9);
+  mk(path.join('live-dir', 'a.md'), 0);
+  age(path.join(drafts, 'old-dir'), 9);
+  age(path.join(drafts, 'live-dir'), 9);
+
+  // The brief file this init was given is kept, whatever its age.
+  let r = s.run(['init', 'sweep', '--file', mine, '--old-file-ok']);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /drafts: {2}deleted 2 draft file\(s\) older than 7 days/);
+  assert.ok(!fs.existsSync(old) && !fs.existsSync(path.join(drafts, 'old-dir')), 'old drafts are gone');
+  assert.ok(fs.existsSync(recent) && fs.existsSync(mine), 'a recent draft and the given brief stay');
+  assert.ok(fs.existsSync(path.join(drafts, 'live-dir', 'a.md')), 'a folder with a recent file stays');
+  s.run(['abort']);
+
+  // So is the folder holding it, when the brief is in a subfolder of drafts.
+  s.run(['abort']);
+  fs.mkdirSync(path.join(drafts, 'sub'));
+  const nested = mk(path.join('sub', 'brief.md'), 30);
+  mk(path.join('sub', 'other.md'), 30);
+  age(path.join(drafts, 'sub'), 30);
+  r = s.run(['init', 'sweep', '--file', nested, '--old-file-ok']);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.ok(fs.existsSync(nested), 'the given brief in an old subfolder stays');
+  assert.match(r.out, /drafts: {2}deleted 1 draft file\(s\)/, 'only the old top-level brief of the first init');
+  fs.rmSync(path.join(drafts, 'sub'), { recursive: true, force: true });
+  s.run(['abort']);
+
+  // A later init has no reason to keep that old brief file. Then nothing old is left: no line.
+  const again = mk('mine-brief.md', 30);
+  r = s.run(['init', 'sweep2'], { input: 'b' });
+  assert.match(r.out, /drafts: {2}deleted 1 draft file\(s\)/);
+  assert.ok(!fs.existsSync(again) && fs.existsSync(recent));
+  s.run(['abort']);
+  r = s.run(['init', 'sweep2'], { input: 'b' });
+  assert.equal(r.code, 0);
+  assert.ok(!r.out.includes('drafts:'), r.out);
+  s.run(['abort']);
+  // No drafts folder at all: no error.
+  fs.rmSync(drafts, { recursive: true, force: true });
+  assert.equal(s.run(['init', 'sweep3'], { input: 'b' }).code, 0);
 });
 
 // --- approval bound to the reviewed tree ------------------------------------------

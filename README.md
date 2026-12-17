@@ -242,6 +242,11 @@ task, and when it's done moves on to the next one; the reviewer follows. An esca
 the queue until you've had a look. Add tasks any time, even while they work. Manage it with
 `collab queue`, `queue rm 2`, `queue move 3 1` and `queue clear`.
 
+The queue is per project folder, but a pair you gave a task of its own (`/collab implement fix
+the review comments`) doesn't wander into it: when that request is done it only takes what you
+queue *while it works* (and the parts of its own split), ends the run, and lists the other queued
+tasks in its final report. They wait until you send `/collab implement` with no task.
+
 Big jobs split themselves: if a task is too big to review in one go, the implementer splits it
 with `collab queue split`, keeps part 1, queues the rest right after with the same options, and
 tells you how it split the work.
@@ -364,7 +369,7 @@ also run themselves. Add `-t <task-id>` to any command to target a task other th
 | Command | What it does |
 |---|---|
 | `collab queue` | List queued tasks (`*` = this project) |
-| `collab queue add [options] "task"` | Queue a task; the implementer starts it after the current one (see [Task options](#task-options)) |
+| `collab queue add [options] "task"` | Queue a task. Added while a pair is working, the implementer starts it after the current task; added at any other time, it waits for `/collab implement` with no task (see [Task options](#task-options)) |
 | `collab queue rm N` · `move N M` · `clear [--all]` | Edit the queue |
 | `collab lessons [add "text" \| rm N]` | List, add or remove this project's lessons (see [Project lessons](#project-lessons)) |
 | `collab phone [set <topic \| url> \| test \| send]` | Show, change or test where `--phone` tasks push to; `send` is for agent CLI hooks (see [Phone notifications](#phone-notifications)) |
@@ -376,12 +381,12 @@ also run themselves. Add `-t <task-id>` to any command to target a task other th
 
 | Command | What it does |
 |---|---|
-| `collab init <slug> [options] [--from-queue [--confirmed "answer"]]` | Start a task (brief on stdin or `--file`) |
-| `collab queue next` · `queue skip` | Show / drop the next queued task for this project |
+| `collab init <slug> [options] [--from-queue [--item N] [--confirmed "answer"]]` | Start a task (brief on stdin or `--file`; a file older than an hour is refused unless `--old-file-ok`). Also deletes drafts older than 7 days |
+| `collab queue next` · `queue skip [N]` | Show / drop the next queued task for this project; with `-t <approved task>`, the next one of that task's run only. Flags a task queued for another branch (`OTHER BRANCH`) |
 | `collab queue split [--reason TEXT]` | Implementer: split the current task (parts on stdin, separated by `=== part ===` lines); part 1 stays, the rest queue next |
 | `collab check` | Run the task's `--check` command |
 | `collab verify` | Implementer: are the project files still the ones the reviewer approved? Exit 0 yes, 17 no. Run before a `--commit` commit |
-| `collab scratch` | Folder for message drafts, notes and logs: the task's own, or a shared drafts folder before `init`. Keeps them out of your project |
+| `collab scratch [--new SLUG]` | Folder for message drafts, notes and logs: the task's own, or a shared drafts folder before `init`. Keeps them out of your project. `--new` prints a fresh, unique path in the drafts folder for a brief written before `init` |
 | `collab join [--after ID] [--force]` | Reviewer: wait until a task exists, print its brief. Refused when the task already has a live reviewer (`--force` takes over from a dead one). With `--after` (the task it just finished), it also stops when the run ends |
 | `collab end` | Implementer: the whole request is done. Ends the run for both agents (final report on stdin or `--file`) |
 | `collab wait <implementer\|reviewer>` | Block until it's that agent's turn (or the task ends). `wait` and `join` take `--timeout SECS` and `--attempt N` (no effect; OpenCode raises it on each retry) |
